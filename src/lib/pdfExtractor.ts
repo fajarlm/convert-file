@@ -17,6 +17,7 @@ interface PdfImageObject {
 interface PageImageItem extends ExtractedImage {
   pageNum: number;
   isCircular?: boolean;
+  used?: boolean;
 }
 
 interface PdfVisualItem {
@@ -83,6 +84,13 @@ interface ClusteredSvgIcon {
   used?: boolean;
 }
 
+interface RectTableBlock {
+  top: number;
+  bottom: number;
+  html: string;
+  rectIndices: number[];
+}
+
 function escapeHtml(str: string): string {
   return str
     .replace(/&/g, "&amp;")
@@ -117,7 +125,7 @@ function parsePdfColor(args: unknown[], kind: "rgb" | "gray" | "cmyk"): string |
   } else if (kind === "gray") {
     const g = Number(args[0]);
     if (!Number.isNaN(g)) {
-      const val = Math.min(255, Math.max(0, Math.round((g <= 1 ? g * 255 : g))));
+      const val = Math.min(255, Math.max(0, Math.round(g <= 1 ? g * 255 : g)));
       const hex = val.toString(16).padStart(2, "0");
       return `#${hex}${hex}${hex}`;
     }
@@ -143,7 +151,7 @@ function isNearWhite(hex: string | undefined): boolean {
     const r = parseInt(h.slice(0, 2), 16);
     const g = parseInt(h.slice(2, 4), 16);
     const b = parseInt(h.slice(4, 6), 16);
-    return r >= 250 && g >= 250 && b >= 250;
+    return r >= 252 && g >= 252 && b >= 252;
   }
   return h === "fff" || h === "ffffff";
 }
@@ -274,7 +282,7 @@ function applyPoint(m: number[], px: number, py: number, pageHeight: number): [n
 }
 
 /**
- * Convert PDF DrawOPS into SVG path string in viewport coordinates, returning bounding box and curve metadata.
+ * Convert PDF DrawOPS into SVG path string in viewport coordinates, returning bounding box and shape metadata.
  */
 function buildSvgPathFromDrawOps(
   data: ArrayLike<number>,
@@ -298,6 +306,7 @@ function buildSvgPathFromDrawOps(
   let hasCurves = false;
   let moveCount = 0;
   let lineCount = 0;
+  const vertices: Array<[number, number]> = [];
 
   const track = (x: number, y: number) => {
     if (x < minX) minX = x;
@@ -309,19 +318,18 @@ function buildSvgPathFromDrawOps(
   for (let i = 0; i < data.length; ) {
     const cmd = data[i++];
     if (cmd === 0) {
-      // DrawOPS.moveTo
       const [x, y] = applyPoint(matrix, data[i++], data[i++], pageHeight);
       track(x, y);
+      vertices.push([x, y]);
       d += `M${x.toFixed(2)} ${y.toFixed(2)} `;
       moveCount++;
     } else if (cmd === 1) {
-      // DrawOPS.lineTo
       const [x, y] = applyPoint(matrix, data[i++], data[i++], pageHeight);
       track(x, y);
+      vertices.push([x, y]);
       d += `L${x.toFixed(2)} ${y.toFixed(2)} `;
       lineCount++;
     } else if (cmd === 2) {
-      // DrawOPS.curveTo
       const [x1, y1] = applyPoint(matrix, data[i++], data[i++], pageHeight);
       const [x2, y2] = applyPoint(matrix, data[i++], data[i++], pageHeight);
       const [x, y] = applyPoint(matrix, data[i++], data[i++], pageHeight);
@@ -331,7 +339,6 @@ function buildSvgPathFromDrawOps(
       d += `C${x1.toFixed(2)} ${y1.toFixed(2)} ${x2.toFixed(2)} ${y2.toFixed(2)} ${x.toFixed(2)} ${y.toFixed(2)} `;
       hasCurves = true;
     } else if (cmd === 3) {
-      // DrawOPS.quadraticCurveTo
       const [x1, y1] = applyPoint(matrix, data[i++], data[i++], pageHeight);
       const [x, y] = applyPoint(matrix, data[i++], data[i++], pageHeight);
       track(x1, y1);
@@ -339,7 +346,6 @@ function buildSvgPathFromDrawOps(
       d += `Q${x1.toFixed(2)} ${y1.toFixed(2)} ${x.toFixed(2)} ${y.toFixed(2)} `;
       hasCurves = true;
     } else if (cmd === 4) {
-      // DrawOPS.closePath
       d += "Z ";
     } else {
       break;
@@ -347,7 +353,20 @@ function buildSvgPathFromDrawOps(
   }
 
   if (!Number.isFinite(minX)) return null;
-  const isSimpleRect = !hasCurves && moveCount === 1 && (lineCount === 3 || lineCount === 4);
+
+  // Verify axis-aligned rectangle strictly (2 distinct X values & 2 distinct Y values)
+  // so diamonds, triangles, and angled polygons stay classified as vector shapes!
+  let isSimpleRect = false;
+  if (!hasCurves && moveCount === 1 && (lineCount === 3 || lineCount === 4) && vertices.length >= 4) {
+    const distinctX: number[] = [];
+    const distinctY: number[] = [];
+    for (const [vx, vy] of vertices) {
+      if (!distinctX.some((x) => Math.abs(x - vx) < 1.2)) distinctX.push(vx);
+      if (!distinctY.some((y) => Math.abs(y - vy) < 1.2)) distinctY.push(vy);
+    }
+    isSimpleRect = distinctX.length === 2 && distinctY.length === 2;
+  }
+
   return {
     d: d.trim(),
     left: minX,
@@ -360,7 +379,7 @@ function buildSvgPathFromDrawOps(
 }
 
 /**
- * Group overlapping or adjacent vector paths into clustered crisp inline <svg> icons.
+ * Group overlapping or adjacent vector paths into clustered crisp inline <svg> icons/shapes.
  */
 function clusterVectorPathsToIcons(paths: PdfVectorPath[]): ClusteredSvgIcon[] {
   if (paths.length === 0) return [];
@@ -402,27 +421,28 @@ function clusterVectorPathsToIcons(paths: PdfVectorPath[]): ClusteredSvgIcon[] {
 
     const width = Math.max(4, right - left);
     const height = Math.max(4, bottom - top);
-    if (width > 140 || height > 140) continue;
+    if (width > 160 || height > 160) continue;
 
-    const padView = 0.5;
+    const padView = 1.5;
     const vx = (left - padView).toFixed(2);
     const vy = (top - padView).toFixed(2);
     const vw = (width + padView * 2).toFixed(2);
     const vh = (height + padView * 2).toFixed(2);
-    const outW = Math.round(Math.max(10, width * 1.15) * 10) / 10;
-    const outH = Math.round(Math.max(10, height * 1.15) * 10) / 10;
+    const scale = width <= 16 && height <= 16 ? 1.15 : 1.05;
+    const outW = Math.round(Math.max(10, width * scale) * 10) / 10;
+    const outH = Math.round(Math.max(10, height * scale) * 10) / 10;
 
     const pathTags = group
       .map((p) => {
         const fillAttr = p.fillColor ? `fill="${p.fillColor}"` : `fill="none"`;
         const strokeAttr = p.strokeColor
-          ? `stroke="${p.strokeColor}" stroke-width="${Math.max(0.5, p.strokeWidth).toFixed(2)}"`
+          ? `stroke="${p.strokeColor}" stroke-width="${Math.max(0.75, p.strokeWidth).toFixed(2)}"`
           : "";
         return `<path d="${p.d}" ${fillAttr} ${strokeAttr} />`;
       })
       .join("");
 
-    const svgHtml = `<svg width="${outW}" height="${outH}" viewBox="${vx} ${vy} ${vw} ${vh}" style="display:block;margin:0 auto;width:${outW}px;height:${outH}px;flex-shrink:0;">${pathTags}</svg>`;
+    const svgHtml = `<svg width="${outW}" height="${outH}" viewBox="${vx} ${vy} ${vw} ${vh}" style="display:inline-block;vertical-align:middle;width:${outW}px;height:${outH}px;flex-shrink:0;">${pathTags}</svg>`;
 
     clusters.push({
       left,
@@ -441,16 +461,26 @@ function clusterVectorPathsToIcons(paths: PdfVectorPath[]): ClusteredSvgIcon[] {
 function resolveFontStyle(
   rawFontName: string,
   styleEntry?: { fontFamily?: string; ascent?: number; descent?: number },
-  commonFontName?: string
+  commonFontObj?: {
+    name?: string;
+    bold?: boolean;
+    italic?: boolean;
+    black?: boolean;
+    loadedName?: string;
+  }
 ): {
   isBold: boolean;
   fontWeight: number;
   isItalic: boolean;
   fontFamily: string;
 } {
-  const combined = `${rawFontName} ${commonFontName || ""} ${styleEntry?.fontFamily || ""}`.toLowerCase();
+  const combined = `${rawFontName} ${commonFontObj?.name || ""} ${commonFontObj?.loadedName || ""} ${
+    styleEntry?.fontFamily || ""
+  }`.toLowerCase();
 
   const isBold =
+    Boolean(commonFontObj?.bold) ||
+    Boolean(commonFontObj?.black) ||
     combined.includes("bold") ||
     combined.includes("black") ||
     combined.includes("heavy") ||
@@ -464,6 +494,7 @@ function resolveFontStyle(
   const fontWeight = isBold ? 700 : isMedium ? 500 : 400;
 
   const isItalic =
+    Boolean(commonFontObj?.italic) ||
     combined.includes("italic") ||
     combined.includes("oblique") ||
     combined.includes("slanted");
@@ -477,7 +508,7 @@ function resolveFontStyle(
   ) {
     fontFamily = "'Courier New', Courier, monospace";
   } else if (
-    combined.includes("serif") && !combined.includes("sans-serif") ||
+    (combined.includes("serif") && !combined.includes("sans-serif")) ||
     combined.includes("times") ||
     combined.includes("georgia") ||
     combined.includes("garamond") ||
@@ -488,6 +519,133 @@ function resolveFontStyle(
   }
 
   return { isBold, fontWeight, isItalic, fontFamily };
+}
+
+function renderRunHtml(it: PdfVisualItem, suppressBg = false): string {
+  const styles: string[] = [
+    `color: ${it.color || "#111111"}`,
+    `font-family: ${it.fontFamily}`,
+    `font-weight: ${it.fontWeight}`,
+    `font-size: ${Math.max(9.5, Math.round(it.fontSize * 10) / 10)}px`,
+  ];
+  if (it.isItalic) styles.push("font-style: italic");
+  if (!suppressBg && it.bgColor) {
+    styles.push(`background-color: ${it.bgColor}; padding: 1px 4px; border-radius: 2px`);
+  }
+
+  const inner = escapeHtml(it.str);
+  if (it.url) {
+    return `<a href="${it.url}" target="_blank" rel="noopener noreferrer" style="${styles.join(
+      "; "
+    )}; text-decoration: none;">${inner}</a>`;
+  }
+  return `<span style="${styles.join("; ")};">${inner}</span>`;
+}
+
+/**
+ * Detect genuine tables built from adjacent rectangle cells (common in Word, Excel, ReportLab, pdf-lib PDFs).
+ */
+function detectRectTables(
+  pdfRects: PdfRect[],
+  rawItems: PdfVisualItem[]
+): RectTableBlock[] {
+  // Group candidate cell rects by horizontal row (matching top & bottom within 3px)
+  const rowGroups: Array<{ top: number; bottom: number; rectIndices: number[] }> = [];
+
+  pdfRects.forEach((r, idx) => {
+    if (r.used || r.width < 18 || r.height < 12 || r.height > 90) return;
+    const group = rowGroups.find(
+      (g) => Math.abs(g.top - r.top) <= 3 && Math.abs(g.bottom - r.bottom) <= 3
+    );
+    if (group) {
+      group.rectIndices.push(idx);
+    } else {
+      rowGroups.push({ top: r.top, bottom: r.bottom, rectIndices: [idx] });
+    }
+  });
+
+  // Keep only rows with >= 2 side-by-side rectangles
+  const multiColRows = rowGroups
+    .filter((g) => g.rectIndices.length >= 2)
+    .map((g) => ({
+      ...g,
+      rectIndices: g.rectIndices.sort((a, b) => pdfRects[a].left - pdfRects[b].left),
+    }))
+    .sort((a, b) => a.top - b.top);
+
+  if (multiColRows.length < 2) return [];
+
+  // Cluster consecutive stacked rows into table blocks
+  const tables: RectTableBlock[] = [];
+  let i = 0;
+  while (i < multiColRows.length) {
+    const cluster = [multiColRows[i]];
+    let j = i + 1;
+    while (j < multiColRows.length) {
+      const prev = cluster[cluster.length - 1];
+      const curr = multiColRows[j];
+      if (Math.abs(curr.top - prev.bottom) <= 6) {
+        cluster.push(curr);
+        j++;
+      } else {
+        break;
+      }
+    }
+
+    if (cluster.length >= 2) {
+      const allIndices: number[] = [];
+      const firstRowRects = cluster[0].rectIndices.map((idx) => pdfRects[idx]);
+      const totalTableW = firstRowRects.reduce((acc, r) => acc + r.width, 0) || 500;
+
+      const rowsHtml = cluster
+        .map((rowGroup, rIdx) => {
+          const cellsHtml = rowGroup.rectIndices
+            .map((rectIdx) => {
+              allIndices.push(rectIdx);
+              const cellRect = pdfRects[rectIdx];
+              cellRect.used = true;
+
+              const cellItems = rawItems
+                .filter(
+                  (it) =>
+                    it.x >= cellRect.left - 3 &&
+                    it.x <= cellRect.right + 3 &&
+                    it.y >= cellRect.top - 2 &&
+                    it.y <= cellRect.bottom + 6
+                )
+                .sort((a, b) => (Math.abs(a.y - b.y) > 3 ? a.y - b.y : a.x - b.x));
+
+              const bgCss = cellRect.fillColor
+                ? `background-color: ${cellRect.fillColor};`
+                : "background-color: #ffffff;";
+              const borderCss = cellRect.strokeColor
+                ? `border: ${Math.max(1, cellRect.strokeWidth || 1)}px solid ${cellRect.strokeColor};`
+                : "border: 1px solid #cbd5e1;";
+              const widthPct = ((cellRect.width / totalTableW) * 100).toFixed(1);
+              const tag = rIdx === 0 && (cellItems.some((c) => c.isBold) || cellRect.fillColor) ? "th" : "td";
+
+              const contentHtml = cellItems.map((it) => renderRunHtml(it, true)).join(" ");
+              return `<${tag} style="${bgCss} ${borderCss} width: ${widthPct}%; padding: 7px 10px; text-align: left; vertical-align: middle;">${contentHtml}</${tag}>`;
+            })
+            .join("");
+          return `<tr>${cellsHtml}</tr>`;
+        })
+        .join("\n");
+
+      const tableTop = cluster[0].top;
+      const tableBottom = cluster[cluster.length - 1].bottom;
+      tables.push({
+        top: tableTop,
+        bottom: tableBottom,
+        rectIndices: allIndices,
+        html: `<table style="width: 100%; border-collapse: collapse; margin: 14px 0; table-layout: fixed;"><tbody>${rowsHtml}</tbody></table>`,
+      });
+    }
+
+    i = j;
+  }
+
+  return tables;
 }
 
 export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtractionResult> {
@@ -519,6 +677,7 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
       PageImageItem & { x: number; y: number; width: number; height: number; isHeader: boolean }
     > = [];
     const pdfLines: PdfLine[] = [];
+    const pdfDots: Array<{ x: number; y: number; size: number; color: string }> = [];
     const pdfRects: PdfRect[] = [];
     const pdfVectorPaths: PdfVectorPath[] = [];
     const textDrawEvents: Array<{ color: string; x: number; y: number }> = [];
@@ -684,7 +843,6 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
               const scaleStroke = Math.hypot(state.matrix[0], state.matrix[1]) || 1;
               const effStrokeW = Math.max(0.75, state.lineWidth * scaleStroke);
 
-              // Classify geometric role
               if (w >= pageW * 0.85 && h >= pageH * 0.85 && hasFill) {
                 if (!isNearWhite(state.fillColor)) {
                   pageBgColor = state.fillColor;
@@ -711,8 +869,8 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
                   color: hasStroke ? state.strokeColor : state.fillColor,
                   dashStyle,
                 });
-              } else if ((built.isSimpleRect || (w >= 45 && h >= 14)) && (hasFill || hasStroke)) {
-                // Skip pure white unbordered rectangles
+              } else if (built.isSimpleRect && (hasFill || hasStroke)) {
+                // Keep even white table cells if they have a stroke border
                 if ((hasFill && !isNearWhite(state.fillColor)) || hasStroke) {
                   pdfRects.push({
                     left: built.left,
@@ -721,14 +879,20 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
                     bottom: built.bottom,
                     width: w,
                     height: h,
-                    fillColor: hasFill && !isNearWhite(state.fillColor) ? state.fillColor : undefined,
+                    fillColor: hasFill ? state.fillColor : undefined,
                     strokeColor: hasStroke ? state.strokeColor : undefined,
                     strokeWidth: hasStroke ? effStrokeW : undefined,
-                    isRounded: built.hasCurves,
+                    isRounded: false,
                   });
                 }
-              } else if (w >= 2 && h >= 2 && w <= 140 && h <= 140 && (hasFill || hasStroke)) {
-                // Vector icon / logo / ornament path
+              } else if (w <= 2.8 && h <= 2.8 && (hasFill || hasStroke)) {
+                pdfDots.push({
+                  x: (built.left + built.right) / 2,
+                  y: (built.top + built.bottom) / 2,
+                  size: Math.max(1, Math.min(3, Math.max(w, h))),
+                  color: hasFill ? state.fillColor : state.strokeColor,
+                });
+              } else if (w >= 2 && h >= 2 && w <= 160 && h <= 160 && (hasFill || hasStroke)) {
                 pdfVectorPaths.push({
                   d: built.d,
                   left: built.left,
@@ -750,13 +914,17 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
           try {
             let timer: ReturnType<typeof setTimeout> | undefined;
             const imgObj = await new Promise<PdfImageObject | null>((resolve) => {
-              const direct = page.objs.get(imgId);
-              if (direct && (direct.data || direct.bitmap)) return resolve(direct as PdfImageObject);
+              if (page.objs.has(imgId)) {
+                const direct = page.objs.get(imgId);
+                if (direct && (direct.data || direct.bitmap)) {
+                  return resolve(direct as PdfImageObject);
+                }
+              }
               page.objs.get(imgId, (obj: PdfImageObject) => {
                 if (timer) clearTimeout(timer);
                 resolve(obj);
               });
-              timer = setTimeout(() => resolve(null), 1200);
+              timer = setTimeout(() => resolve(null), 1500);
             });
             if (timer) clearTimeout(timer);
 
@@ -768,7 +936,7 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
                 const imgX = Math.round(state.matrix[4]);
                 const imgY = Math.round(pageH - state.matrix[5] - imgH);
 
-                if (imgW >= 24 && imgH >= 24) {
+                if (imgW >= 20 && imgH >= 20) {
                   const item = {
                     dataUrl,
                     x: imgX,
@@ -793,10 +961,41 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
       console.warn("Operator list error on page", pageNum, opErr);
     }
 
-    // Cluster vector shapes into inline SVG icons
+    // Reconstruct horizontal dotted lines drawn as repeated small dots (Chrome/Skia dotted borders)
+    if (pdfDots.length >= 6) {
+      const dotRows: Array<{ y: number; dots: typeof pdfDots }> = [];
+      for (const dot of pdfDots) {
+        const row = dotRows.find((r) => Math.abs(r.y - dot.y) <= 2);
+        if (row) {
+          row.dots.push(dot);
+        } else {
+          dotRows.push({ y: dot.y, dots: [dot] });
+        }
+      }
+      for (const row of dotRows) {
+        if (row.dots.length >= 6) {
+          row.dots.sort((a, b) => a.x - b.x);
+          const minX = row.dots[0].x;
+          const maxX = row.dots[row.dots.length - 1].x;
+          if (maxX - minX >= 30) {
+            pdfLines.push({
+              type: "h",
+              x1: minX,
+              y1: row.y,
+              x2: maxX,
+              y2: row.y,
+              thickness: row.dots[0].size,
+              color: row.dots[0].color,
+              dashStyle: "dotted",
+            });
+          }
+        }
+      }
+    }
+
     const vectorIcons = clusterVectorPathsToIcons(pdfVectorPaths);
 
-    // 2. Extract clickable Link Annotations
+    // 2. Extract Link Annotations
     const pageLinkAnns: Array<{ url: string; left: number; top: number; right: number; bottom: number }> = [];
     try {
       const annotations = await page.getAnnotations();
@@ -819,7 +1018,7 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
       console.warn("PDF annotations extraction warning:", annErr);
     }
 
-    // 3. Structured Text Extraction with Exact Font, Color, Background, & Link matching
+    // 3. Structured Text Extraction
     const textContent = await page.getTextContent();
     const stylesMap = (textContent.styles || {}) as Record<
       string,
@@ -845,25 +1044,28 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
       const fontName = item.fontName || "";
       const width = item.width || item.str.length * fontSize * 0.5;
 
-      // Inspect commonObjs font descriptor for real font name/weight/italic
-      let commonFontName = "";
+      let commonFontObj:
+        | { name?: string; bold?: boolean; italic?: boolean; black?: boolean; loadedName?: string }
+        | undefined;
       try {
         if (fontName && page.commonObjs.has(fontName)) {
-          const fObj = page.commonObjs.get(fontName) as { name?: string } | undefined;
-          if (fObj?.name) commonFontName = fObj.name;
+          commonFontObj = page.commonObjs.get(fontName) as typeof commonFontObj;
         }
       } catch {
         // ignore
       }
 
-      const fontInfo = resolveFontStyle(fontName, stylesMap[fontName], commonFontName);
+      const fontInfo = resolveFontStyle(fontName, stylesMap[fontName], commonFontObj);
 
-      // Match text color from draw events by closest coordinate or sequential fallback
       let color = "#111111";
       if (textDrawEvents.length > 0) {
         let bestEvent = textDrawEvents[fallbackEventIdx];
         let bestDist = Infinity;
-        for (let k = Math.max(0, fallbackEventIdx - 10); k < Math.min(textDrawEvents.length, fallbackEventIdx + 25); k++) {
+        for (
+          let k = Math.max(0, fallbackEventIdx - 10);
+          k < Math.min(textDrawEvents.length, fallbackEventIdx + 25);
+          k++
+        ) {
           const ev = textDrawEvents[k];
           const dist = Math.hypot(ev.x - x, ev.y - y);
           if (dist < bestDist) {
@@ -879,10 +1081,10 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
         fallbackEventIdx++;
       }
 
-      // Check if text sits inside a colored background rectangle
       const enclosingRect = pdfRects.find(
         (r) =>
           r.fillColor &&
+          !isNearWhite(r.fillColor) &&
           x >= r.left - 4 &&
           x <= r.right + 4 &&
           y >= r.top - 2 &&
@@ -912,9 +1114,70 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
 
     rawItems.sort((a, b) => (Math.abs(a.y - b.y) > 3.5 ? a.y - b.y : a.x - b.x));
 
-    // Group into horizontal line buckets (tolerance 4px)
+    // For opaque Chrome/Skia subsetted fonts (where commonObjs omits .bold), identify emphasis/heading fonts vs dominant body font
+    const fontCharStats = new Map<string, { chars: number; maxRun: number; runs: number; opaque: boolean }>();
+    for (const it of rawItems) {
+      let hasExplicitWeight = false;
+      try {
+        if (it.fontName && page.commonObjs.has(it.fontName)) {
+          const fObj = page.commonObjs.get(it.fontName) as { bold?: boolean; name?: string } | undefined;
+          if (fObj && (fObj.bold !== undefined || Boolean(fObj.name))) {
+            hasExplicitWeight = true;
+          }
+        }
+      } catch {
+        // ignore
+      }
+      const stat = fontCharStats.get(it.fontName) || {
+        chars: 0,
+        maxRun: 0,
+        runs: 0,
+        opaque: !hasExplicitWeight,
+      };
+      const len = it.str.trim().length;
+      stat.chars += len;
+      stat.maxRun = Math.max(stat.maxRun, len);
+      stat.runs += 1;
+      fontCharStats.set(it.fontName, stat);
+    }
+
+    let dominantBodyFont = "";
+    let maxFontChars = -1;
+    fontCharStats.forEach((st, fn) => {
+      if (st.chars > maxFontChars) {
+        maxFontChars = st.chars;
+        dominantBodyFont = fn;
+      }
+    });
+
+    if (fontCharStats.size >= 2) {
+      for (const it of rawItems) {
+        const st = fontCharStats.get(it.fontName);
+        if (
+          st &&
+          st.opaque &&
+          it.fontName !== dominantBodyFont &&
+          st.maxRun <= 65 &&
+          it.fontWeight === 400 &&
+          !it.isItalic
+        ) {
+          it.isBold = true;
+          it.fontWeight = 700;
+        }
+      }
+    }
+
+    // Detect Rectangle-based Tables BEFORE line bucketing consumes cells
+    const rectTables = detectRectTables(pdfRects, rawItems);
+
+    const isInsideRectTable = (it: PdfVisualItem) =>
+      rectTables.some((tb) => it.y >= tb.top - 2 && it.y <= tb.bottom + 6);
+
+    const nonTableItems = rawItems.filter((it) => !isInsideRectTable(it));
+
+    // Group non-table items into horizontal line buckets
     const lineBuckets: Array<{ y: number; items: PdfVisualItem[] }> = [];
-    for (const item of rawItems) {
+    for (const item of nonTableItems) {
       const existing = lineBuckets.find((b) => Math.abs(b.y - item.y) <= 4);
       if (existing) {
         existing.items.push(item);
@@ -923,61 +1186,73 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
       }
     }
 
-    const pagePlainText = lineBuckets
-      .map((b) =>
-        b.items
-          .sort((a, c) => a.x - c.x)
-          .map((it) => it.str)
-          .join(" ")
-      )
-      .join("\n");
-    allPageTexts.push(pagePlainText);
+    // Build full plain text including table cells
+    const fullTextLines: Array<{ y: number; str: string }> = rawItems.map((it) => ({
+      y: it.y,
+      str: it.str,
+    }));
+    allPageTexts.push(fullTextLines.map((l) => l.str).join(" "));
 
     // 4. Reconstruct Visual Page Sheet
     const pageElements: string[] = [];
     const profileImg = pageImages.find((img) => img.isHeader);
 
-    // Detect if Page 1 is a structured CV Header (photo or big title + contacts at y < 155)
-    const headerRows = lineBuckets.filter((b) => b.y < 155);
+    // Check top header region (y < 145)
+    const headerRows = lineBuckets.filter((b) => b.y < 145);
     const headerItems = headerRows.flatMap((r) => r.items);
-    const isCvHeader =
-      pageNum === 1 &&
-      (Boolean(profileImg) ||
-        (headerItems.some((it) => it.fontSize >= 15) &&
-          headerItems.some(
-            (it) => it.x >= 280 && (it.str.includes("@") || it.str.includes("+") || !!it.url)
-          )));
+    const headerBgRect = pdfRects.find(
+      (r) => !r.used && r.top < 120 && r.bottom <= 185 && r.width > pageW * 0.45 && r.fillColor
+    );
+
+    const contactItems = headerItems
+      .filter(
+        (it) =>
+          it.x >= 280 &&
+          (it.str.includes("@") ||
+            it.str.includes("+") ||
+            it.str.includes(".com") ||
+            it.str.toLowerCase().includes("linkedin") ||
+            it.str.toLowerCase().includes("portofolio") ||
+            it.str.toLowerCase().includes("github") ||
+            it.str.toLowerCase().includes("indonesia") ||
+            !!it.url)
+      )
+      .sort((a, b) => a.y - b.y);
+
+    const isCvHeader = pageNum === 1 && contactItems.length >= 2;
+    const isBannerHeader =
+      pageNum === 1 && !isCvHeader && Boolean(headerBgRect) && headerItems.length > 0;
+
+    let bodyStartY = 0;
 
     if (isCvHeader) {
-      const nameItem = headerItems.find((it) => it.fontSize >= 16) || headerItems[0];
-      const roleItem = headerItems.find((it) => it !== nameItem && it.x < 250 && it.fontSize >= 9.5);
-      const contactItems = headerItems
-        .filter(
-          (it) =>
-            it !== nameItem &&
-            it !== roleItem &&
-            (it.x >= 280 ||
-              it.str.includes("@") ||
-              it.str.includes("+") ||
-              it.str.includes(".com") ||
-              it.str.toLowerCase().includes("linkedin") ||
-              it.str.toLowerCase().includes("portofolio") ||
-              !!it.url)
-        )
-        .sort((a, b) => a.y - b.y);
-
-      const headerBgRect = pdfRects.find(
-        (r) => r.top < 30 && r.bottom <= 185 && r.width > pageW * 0.5 && r.fillColor
-      );
       if (headerBgRect) headerBgRect.used = true;
+      if (profileImg) profileImg.used = true;
+      bodyStartY = 145;
+
+      const nameItem = headerItems.find((it) => it.fontSize >= 16) || headerItems[0];
+      const roleItem = headerItems.find(
+        (it) => it !== nameItem && !contactItems.includes(it) && it.x < 280 && it.fontSize >= 9.5
+      );
+      const headerMaxY = Math.max(
+        profileImg ? profileImg.y + profileImg.height : 0,
+        ...headerItems.map((it) => it.y)
+      );
 
       const headerLine = pdfLines.find(
-        (l) => l.type === "h" && l.y1 >= 115 && l.y1 <= 170 && l.x2 - l.x1 > pageW * 0.4
+        (l) =>
+          !l.used &&
+          l.type === "h" &&
+          l.y1 >= headerMaxY - 4 &&
+          l.y1 <= headerMaxY + 24 &&
+          l.x2 - l.x1 > pageW * 0.4
       );
       if (headerLine) headerLine.used = true;
 
       const photoWidthPx = profileImg?.width ? Math.round(profileImg.width * 1.333) || 106 : 106;
-      const photoRadius = profileImg?.isCircular ? "border-radius: 50%; object-fit: cover;" : "object-fit: contain;";
+      const photoRadius = profileImg?.isCircular
+        ? "border-radius: 50%; object-fit: cover;"
+        : "object-fit: contain;";
       const photoHtml = profileImg
         ? `<div style="flex-shrink: 0;">
             <img class="resizable-doc-img" src="${profileImg.dataUrl}" alt="Foto Profil" style="width: ${photoWidthPx}px; height: ${
@@ -986,47 +1261,50 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
           </div>`
         : "";
 
-      const contactsHtml =
-        contactItems.length > 0
-          ? `<div style="display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: #111111; min-width: 200px;">
-              ${contactItems
-                .map((c) => {
-                  const parsed = parseContactItem(c);
-                  // Prefer actual PDF vector icon located right next to this contact item
-                  const nearbyIcon = vectorIcons.find(
-                    (ic) =>
-                      !ic.used &&
-                      ic.right <= c.x + 6 &&
-                      c.x - ic.left < 34 &&
-                      Math.abs((ic.top + ic.bottom) / 2 - (c.y - c.fontSize * 0.35)) < 12
-                  );
-                  if (nearbyIcon) nearbyIcon.used = true;
+      const contactsHtml = `<div style="display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: #111111; min-width: 200px;">
+        ${contactItems
+          .map((c) => {
+            const parsed = parseContactItem(c);
+            const nearbyIcon = vectorIcons.find(
+              (ic) =>
+                !ic.used &&
+                ic.right <= c.x + 6 &&
+                c.x - ic.left < 34 &&
+                Math.abs((ic.top + ic.bottom) / 2 - (c.y - c.fontSize * 0.35)) < 12
+            );
+            if (nearbyIcon) nearbyIcon.used = true;
 
-                  const iconSvg = nearbyIcon ? nearbyIcon.svgHtml : getContactSvg(parsed.type);
-                  const textStyle = `color: ${c.color || "#111111"}; font-family: ${c.fontFamily}; font-size: ${Math.max(11, Math.min(13, c.fontSize))}px; text-decoration: none; display: inline-block; vertical-align: middle; line-height: 16px;`;
-                  const content = parsed.href
-                    ? `<a href="${parsed.href}" ${
-                        parsed.href.startsWith("http") ? 'target="_blank" rel="noopener noreferrer"' : ""
-                      } style="${textStyle}">${escapeHtml(parsed.label)}</a>`
-                    : `<span style="${textStyle}">${escapeHtml(parsed.label)}</span>`;
-                  return `
-                    <table class="pdf-contact-row" style="border: none !important; border-collapse: collapse !important; margin: 0 0 3px 0 !important; padding: 0 !important; width: auto !important; background: transparent !important; line-height: 1 !important;">
-                      <tbody>
-                        <tr style="border: none !important; background: transparent !important; height: 16px !important;">
-                          <td class="pdf-contact-cell" style="border: none !important; padding: 0 8px 0 0 !important; vertical-align: middle !important; width: 16px !important; height: 16px !important; text-align: center !important; background: transparent !important; line-height: 1 !important;">
-                            ${iconSvg}
-                          </td>
-                          <td class="pdf-contact-cell" style="border: none !important; padding: 0 !important; vertical-align: middle !important; font-size: 12px !important; line-height: 16px !important; height: 16px !important; color: ${c.color || "#111111"} !important; background: transparent !important; white-space: nowrap !important;">
-                            ${content}
-                          </td>
-                        </tr>
-                      </tbody>
-                    </table>
-                  `;
-                })
-                .join("")}
-            </div>`
-          : "";
+            const iconSvg = nearbyIcon ? nearbyIcon.svgHtml : getContactSvg(parsed.type);
+            const textStyle = `color: ${c.color || "#111111"}; font-family: ${
+              c.fontFamily
+            }; font-size: ${Math.max(
+              11,
+              Math.min(13, c.fontSize)
+            )}px; text-decoration: none; display: inline-block; vertical-align: middle; line-height: 16px;`;
+            const content = parsed.href
+              ? `<a href="${parsed.href}" ${
+                  parsed.href.startsWith("http") ? 'target="_blank" rel="noopener noreferrer"' : ""
+                } style="${textStyle}">${escapeHtml(parsed.label)}</a>`
+              : `<span style="${textStyle}">${escapeHtml(parsed.label)}</span>`;
+            return `
+              <table class="pdf-contact-row" style="border: none !important; border-collapse: collapse !important; margin: 0 0 3px 0 !important; padding: 0 !important; width: auto !important; background: transparent !important; line-height: 1 !important;">
+                <tbody>
+                  <tr style="border: none !important; background: transparent !important; height: 16px !important;">
+                    <td class="pdf-contact-cell" style="border: none !important; padding: 0 8px 0 0 !important; vertical-align: middle !important; width: 16px !important; height: 16px !important; text-align: center !important; background: transparent !important; line-height: 1 !important;">
+                      ${iconSvg}
+                    </td>
+                    <td class="pdf-contact-cell" style="border: none !important; padding: 0 !important; vertical-align: middle !important; font-size: 12px !important; line-height: 16px !important; height: 16px !important; color: ${
+                      c.color || "#111111"
+                    } !important; background: transparent !important; white-space: nowrap !important;">
+                      ${content}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            `;
+          })
+          .join("")}
+      </div>`;
 
       const headerBorderStyle = headerLine
         ? `${Math.max(1, headerLine.thickness)}px ${headerLine.dashStyle} ${headerLine.color}`
@@ -1042,11 +1320,15 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
           <div style="display: flex; align-items: flex-start; gap: 20px;">
             ${photoHtml}
             <div>
-              <h1 style="font-size: ${nameItem?.fontSize ? Math.round(nameItem.fontSize * 1.1) : 24}px; font-weight: ${
-        nameItem?.fontWeight || 700
-      }; font-family: ${nameItem?.fontFamily || "inherit"}; color: ${
-        nameItem?.color || "#111111"
-      }; margin: 0 0 4px 0; letter-spacing: -0.2px;">${escapeHtml(nameItem?.str || "")}</h1>
+              <h1 style="font-size: ${
+                nameItem?.fontSize ? Math.round(nameItem.fontSize * 1.1) : 24
+              }px; font-weight: ${nameItem?.fontWeight || 700}; font-family: ${
+        nameItem?.fontFamily || "inherit"
+      }; color: ${nameItem?.color || "#111111"}; margin: 0 0 4px 0; letter-spacing: -0.2px; ${
+        (nameItem?.str?.length || 0) <= 28 ? "white-space: nowrap;" : ""
+      }">${escapeHtml(
+        nameItem?.str || ""
+      )}</h1>
               ${
                 roleItem
                   ? `<div style="font-size: ${Math.max(12.5, roleItem.fontSize)}px; font-weight: ${
@@ -1063,26 +1345,81 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
           ${contactsHtml}
         </div>
       `);
+    } else if (isBannerHeader && headerBgRect) {
+      headerBgRect.used = true;
+      bodyStartY = headerBgRect.bottom + 4;
 
-      const bodyBuckets = lineBuckets.filter((b) => b.y >= 155);
-      renderPageBuckets(bodyBuckets, pageElements, pageH, pdfLines, pdfRects, vectorIcons);
-    } else {
-      renderPageBuckets(lineBuckets, pageElements, pageH, pdfLines, pdfRects, vectorIcons);
-    }
+      const bannerItems = lineBuckets.filter(
+        (b) => b.y >= headerBgRect.top - 2 && b.y <= headerBgRect.bottom + 4
+      );
+      const bannerImages = pageImages.filter(
+        (img) => img.y >= headerBgRect.top - 10 && img.y <= headerBgRect.bottom + 10
+      );
+      bannerImages.forEach((im) => {
+        im.used = true;
+      });
+      const bannerVectors = vectorIcons.filter(
+        (ic) => ic.top >= headerBgRect.top - 10 && ic.bottom <= headerBgRect.bottom + 10
+      );
+      bannerVectors.forEach((ic) => {
+        ic.used = true;
+      });
 
-    // Append body images
-    const bodyImages = pageImages.filter((img) => img !== profileImg);
-    for (const bImg of bodyImages) {
-      const radiusStyle = bImg.isCircular ? "border-radius: 50%; object-fit: cover;" : "object-fit: contain;";
+      const bannerImgHtml = bannerImages
+        .map((img) => {
+          const wPx = Math.round(img.width * 1.25) || 80;
+          const rCss = img.isCircular ? "border-radius: 50%; object-fit: cover;" : "object-fit: contain;";
+          return `<div style="flex-shrink: 0;"><img class="resizable-doc-img" src="${img.dataUrl}" alt="Gambar Header" style="width: ${wPx}px; height: auto; ${rCss} display: block; cursor: pointer;" /></div>`;
+        })
+        .join("");
+
+      const bannerTextHtml = bannerItems
+        .map((b, idx) => {
+          b.items.sort((a, c) => a.x - c.x);
+          const lineRuns = b.items.map((it) => renderRunHtml(it, true)).join(" ");
+          return idx === 0
+            ? `<div style="margin: 0 0 4px 0;">${lineRuns}</div>`
+            : `<div style="margin: 2px 0;">${lineRuns}</div>`;
+        })
+        .join("");
+
+      const bannerIconsHtml =
+        bannerVectors.length > 0
+          ? `<div style="display: flex; align-items: center; gap: 10px; flex-shrink: 0;">${bannerVectors
+              .map((ic) => ic.svgHtml)
+              .join("")}</div>`
+          : "";
+
+      const bBorder = headerBgRect.strokeColor
+        ? `border: ${Math.max(1, headerBgRect.strokeWidth || 1)}px solid ${headerBgRect.strokeColor};`
+        : "";
+
       pageElements.push(`
-        <div class="doc-body-image" style="text-align: center; margin: 16px 0;">
-          <img class="resizable-doc-img" src="${bImg.dataUrl}" alt="Gambar Dokumen" style="width: ${Math.min(
-        640,
-        Math.max(80, Math.round(bImg.width * 1.333))
-      )}px; max-width: 100%; height: auto; ${radiusStyle} display: inline-block; cursor: pointer;" />
+        <div class="pdf-banner-header" style="display: flex; justify-content: space-between; align-items: center; gap: 18px; background-color: ${
+          headerBgRect.fillColor || "#1e293b"
+        }; ${bBorder} padding: 18px 22px; border-radius: ${
+        headerBgRect.isRounded ? "8px" : "4px"
+      }; margin-bottom: 20px;">
+          <div style="display: flex; align-items: center; gap: 18px;">
+            ${bannerImgHtml}
+            <div>${bannerTextHtml}</div>
+          </div>
+          ${bannerIconsHtml}
         </div>
       `);
     }
+
+    const bodyBuckets = lineBuckets.filter((b) => b.y >= bodyStartY);
+    renderPageBuckets(
+      bodyBuckets,
+      pageElements,
+      pageH,
+      pdfLines,
+      pdfRects,
+      vectorIcons,
+      rectTables,
+      pageImages
+    );
 
     pageSheetsHtml.push(`
       <div class="pdf-page-sheet doc-page-sheet" style="width: 100%; max-width: 794px; min-height: 1050px; margin: 0 auto 32px auto; background-color: ${pageBgColor}; padding: 48px 56px; box-shadow: 0 4px 20px rgba(0,0,0,0.12); border-radius: 4px; box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #222222; position: relative;">
@@ -1098,42 +1435,120 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
   };
 }
 
-function renderRunHtml(it: PdfVisualItem): string {
-  const styles: string[] = [
-    `color: ${it.color || "#111111"}`,
-    `font-family: ${it.fontFamily}`,
-    `font-weight: ${it.fontWeight}`,
-    `font-size: ${Math.max(10, Math.round(it.fontSize * 10) / 10)}px`,
-  ];
-  if (it.isItalic) styles.push("font-style: italic");
-  if (it.bgColor) styles.push(`background-color: ${it.bgColor}; padding: 1px 4px; border-radius: 2px`);
-
-  const inner = escapeHtml(it.str);
-  if (it.url) {
-    return `<a href="${it.url}" target="_blank" rel="noopener noreferrer" style="${styles.join(
-      "; "
-    )}; text-decoration: none;">${inner}</a>`;
-  }
-  return `<span style="${styles.join("; ")};">${inner}</span>`;
-}
-
 function renderPageBuckets(
   buckets: Array<{ y: number; items: PdfVisualItem[] }>,
   output: string[],
   pageHeight: number,
   pdfLines: PdfLine[],
   pdfRects: PdfRect[],
-  vectorIcons: ClusteredSvgIcon[]
+  vectorIcons: ClusteredSvgIcon[],
+  rectTables: RectTableBlock[],
+  pageImages: Array<
+    PageImageItem & { x: number; y: number; width: number; height: number; isHeader: boolean }
+  >
 ) {
+  const renderedTables = new Set<RectTableBlock>();
+
+  const flushVisualsBeforeY = (targetY: number, prevY: number) => {
+    const pendingBlocks: Array<{ sortY: number; html: string }> = [];
+
+    // 1. Collect standalone horizontal divider lines between prevY and targetY
+    const pendingLines = pdfLines
+      .filter((l) => !l.used && l.type === "h" && l.y1 > prevY && l.y1 < targetY - 6 && l.x2 - l.x1 > 60);
+    for (const ln of pendingLines) {
+      ln.used = true;
+      pendingBlocks.push({
+        sortY: ln.y1,
+        html: `<hr class="doc-divider" style="border: none; border-top: ${Math.max(
+          1,
+          ln.thickness
+        )}px ${ln.dashStyle} ${ln.color}; margin: 12px 0;" />`,
+      });
+    }
+
+    // 2. Collect rectangle tables positioned before targetY
+    const pendingTables = rectTables.filter((tb) => !renderedTables.has(tb) && tb.top < targetY);
+    for (const tb of pendingTables) {
+      renderedTables.add(tb);
+      pendingBlocks.push({ sortY: tb.top, html: tb.html });
+    }
+
+    // 3. Collect body images positioned before targetY
+    const pendingImages = pageImages.filter((img) => !img.used && img.y < targetY);
+    for (const bImg of pendingImages) {
+      bImg.used = true;
+      const radiusStyle = bImg.isCircular
+        ? "border-radius: 50%; object-fit: cover;"
+        : "object-fit: contain;";
+      const alignStyle = bImg.x < 100 ? "left" : bImg.x > 250 ? "right" : "center";
+      pendingBlocks.push({
+        sortY: bImg.y,
+        html: `
+        <div class="doc-body-image" style="text-align: ${alignStyle}; margin: 14px 0;">
+          <img class="resizable-doc-img" src="${bImg.dataUrl}" alt="Gambar Dokumen" style="width: ${Math.min(
+          640,
+          Math.max(60, Math.round(bImg.width * 1.25))
+        )}px; max-width: 100%; height: auto; ${radiusStyle} display: inline-block; cursor: pointer;" />
+        </div>
+      `,
+      });
+    }
+
+    // 4. Collect standalone vector shapes positioned between prevY and targetY
+    const pendingIcons = vectorIcons
+      .filter((ic) => !ic.used && ic.top > prevY && ic.bottom < targetY)
+      .sort((a, b) => a.top - b.top);
+    if (pendingIcons.length > 0) {
+      pendingIcons.forEach((ic) => {
+        ic.used = true;
+      });
+      pendingBlocks.push({
+        sortY: pendingIcons[0].top,
+        html: `<div class="doc-vector-row" style="display: flex; align-items: center; gap: 12px; margin: 8px 0;">${pendingIcons
+          .map((ic) => ic.svgHtml)
+          .join("")}</div>`,
+      });
+    }
+
+    pendingBlocks.sort((a, b) => a.sortY - b.sortY);
+    for (const blk of pendingBlocks) {
+      output.push(blk.html);
+    }
+  };
+
+  let prevY = -1;
   let i = 0;
   while (i < buckets.length) {
     const bucket = buckets[i];
     bucket.items.sort((a, b) => a.x - b.x);
 
+    // Flush tables, divider lines, images, and shapes that appear before this line
+    // (Note: skip attaching rightInlineIcons until after line check, so pre-consume any right icon aligned on this bucket's Y first)
+    const preMatchedInlineIcons = vectorIcons.filter(
+      (ic) =>
+        !ic.used &&
+        ic.width <= 18 &&
+        ic.height <= 18 &&
+        ic.left >= bucket.items[0].x - 4 &&
+        Math.abs((ic.top + ic.bottom) / 2 - (bucket.y - bucket.items[0].fontSize * 0.35)) < 9
+    );
+    preMatchedInlineIcons.forEach((ic) => {
+      ic.used = true;
+    });
+    flushVisualsBeforeY(bucket.y, prevY);
+    // Restore pre-matched icons so the bucket itself picks them up right below
+    preMatchedInlineIcons.forEach((ic) => {
+      ic.used = false;
+    });
+    prevY = bucket.y;
+
     // Page number footer
-    if (bucket.y > pageHeight - 45) {
+    if (bucket.y > pageHeight - 55) {
       output.push(
-        `<div style="text-align: right; font-size: 11px; color: #888888; margin-top: 24px;">${escapeHtml(
+        `<div style="text-align: right; font-size: ${Math.max(
+          9.5,
+          bucket.items[0]?.fontSize || 10.5
+        )}px; color: ${bucket.items[0]?.color || "#737373"}; margin-top: 10px;">${escapeHtml(
           bucket.items.map((it) => it.str).join(" ")
         )}</div>`
       );
@@ -1141,8 +1556,8 @@ function renderPageBuckets(
       continue;
     }
 
-    // Check if consecutive rows belong to a bordered grid / table in PDF
-    const verticalLinesPresent = pdfLines.filter((l) => l.type === "v").length >= 2;
+    // Fallback: Check vertical+horizontal line grid table if no rect table already covered it
+    const verticalLinesPresent = pdfLines.filter((l) => !l.used && l.type === "v").length >= 2;
     if (verticalLinesPresent && bucket.items.length >= 2) {
       const tableBuckets: Array<{ y: number; items: PdfVisualItem[] }> = [bucket];
       let j = i + 1;
@@ -1150,9 +1565,13 @@ function renderPageBuckets(
         const nextB = buckets[j];
         nextB.items.sort((a, b) => a.x - b.x);
         const insideTableGrid = pdfLines.some(
-          (l) => l.type === "v" && nextB.y >= l.y1 - 8 && nextB.y <= l.y2 + 8
+          (l) => !l.used && l.type === "v" && nextB.y >= l.y1 - 8 && nextB.y <= l.y2 + 8
         );
-        if (insideTableGrid && nextB.items.length >= 2 && nextB.y - tableBuckets[tableBuckets.length - 1].y < 55) {
+        if (
+          insideTableGrid &&
+          nextB.items.length >= 2 &&
+          nextB.y - tableBuckets[tableBuckets.length - 1].y < 55
+        ) {
           tableBuckets.push(nextB);
           j++;
         } else {
@@ -1161,7 +1580,7 @@ function renderPageBuckets(
       }
 
       if (tableBuckets.length >= 2) {
-        const borderSample = pdfLines.find((l) => l.type === "h" || l.type === "v");
+        const borderSample = pdfLines.find((l) => !l.used && (l.type === "h" || l.type === "v"));
         const borderCss = borderSample
           ? `${Math.max(1, borderSample.thickness)}px ${borderSample.dashStyle} ${borderSample.color}`
           : "1px solid #cbd5e1";
@@ -1175,7 +1594,7 @@ function renderPageBuckets(
               const bg = cellItem?.bgColor || rowBg || (rIdx === 0 ? "#f8fafc" : "transparent");
               const tag = rIdx === 0 && cellItem?.isBold ? "th" : "td";
               return `<${tag} style="border: ${borderCss}; padding: 6px 10px; background-color: ${bg}; text-align: left; vertical-align: middle;">${
-                cellItem ? renderRunHtml(cellItem) : ""
+                cellItem ? renderRunHtml(cellItem, true) : ""
               }</${tag}>`;
             });
             return `<tr>${cells.join("")}</tr>`;
@@ -1185,12 +1604,31 @@ function renderPageBuckets(
         output.push(
           `<table style="width: 100%; border-collapse: collapse; margin: 12px 0; border: ${borderCss};"><tbody>${rowsHtml}</tbody></table>`
         );
+        prevY = tableBuckets[tableBuckets.length - 1].y;
         i = j;
         continue;
       }
     }
 
     const first = bucket.items[0];
+
+    // Attach small inline right-side icons (like ↗ external link arrows) before flushing standalone icons
+    const rightInlineIcons = vectorIcons.filter(
+      (ic) =>
+        !ic.used &&
+        ic.width <= 18 &&
+        ic.height <= 18 &&
+        ic.left >= first.x - 4 &&
+        Math.abs((ic.top + ic.bottom) / 2 - (bucket.y - first.fontSize * 0.35)) < 9
+    );
+    rightInlineIcons.forEach((ic) => {
+      ic.used = true;
+    });
+    const inlineSuffixHtml =
+      rightInlineIcons.length > 0
+        ? ` ${rightInlineIcons.map((ic) => ic.svgHtml).join(" ")}`
+        : "";
+
     let fullLineStr = bucket.items.map((it) => it.str).join(" ").trim();
     fullLineStr = fullLineStr
       .replace(/\bSUMM\s+ARY\b/gi, "SUMMARY")
@@ -1198,33 +1636,42 @@ function renderPageBuckets(
       .replace(/[\s\u200B\uFEFF⋮·:;|]+$/g, "")
       .trim();
 
-    // Check if an actual PDF horizontal line lies directly underneath this line
+    // Check if an actual horizontal line lies directly underneath this line
     const underline = pdfLines.find(
-      (l) => !l.used && l.type === "h" && l.y1 >= bucket.y - 2 && l.y1 <= bucket.y + 14 && l.x2 - l.x1 > 80
+      (l) =>
+        !l.used &&
+        l.type === "h" &&
+        l.y1 >= bucket.y - 2 &&
+        l.y1 <= bucket.y + 16 &&
+        l.x2 - l.x1 > 80
     );
 
-    // Check if an unused colored banner/card rect encloses this line
     const cardRect = pdfRects.find(
       (r) =>
         !r.used &&
         r.width > 120 &&
         r.height >= 16 &&
-        r.height <= 45 &&
+        r.height <= 75 &&
         bucket.y >= r.top - 2 &&
-        bucket.y <= r.bottom + 6 &&
+        bucket.y <= r.bottom + 8 &&
         (r.fillColor || r.strokeColor)
     );
 
+    const isTwoColRow =
+      bucket.items.length === 2 && bucket.items[1].x - bucket.items[0].x > 100;
+
     const isHeading =
+      (!isTwoColRow || Boolean(underline)) &&
       bucket.items.length <= 2 &&
       (first.fontSize >= 10.5 || first.isBold) &&
-      (/^(ringkasan|summary|profil|profile|pengalaman|experience|proyek|projects|pendidikan|education|keahlian|skills|kemampuan|sertifikasi|certificates|bahasa|languages|awards|organisasi)/i.test(
+      (/^(ringkasan|summary|profil|profile|pengalaman|experience|proyek|projects|pendidikan|education|keahlian|skills|kemampuan|sertifikasi|certificates|bahasa|languages|awards|organisasi|\d+\.\s+[A-Z])/i.test(
         fullLineStr
       ) ||
-        (first.str === first.str.toUpperCase() && first.str.length >= 3 && !first.str.includes("@")) ||
+        (first.str === first.str.toUpperCase() &&
+          first.str.length >= 3 &&
+          !first.str.includes("@")) ||
         Boolean(underline));
 
-    // Find any unused vector icon located right to the left of this line
     const leftIcon = vectorIcons.find(
       (ic) =>
         !ic.used &&
@@ -1234,39 +1681,35 @@ function renderPageBuckets(
     );
     if (leftIcon) leftIcon.used = true;
 
-    if (isHeading) {
+    if (isHeading && !cardRect) {
       if (underline) underline.used = true;
-      if (cardRect) cardRect.used = true;
       const borderBottomCss = underline
         ? `${Math.max(1, underline.thickness)}px ${underline.dashStyle} ${underline.color}`
-        : cardRect?.fillColor
-        ? "none"
-        : "1px dotted #888888";
-      const bgCss = cardRect?.fillColor
-        ? `background-color: ${cardRect.fillColor}; padding: 6px 10px; border-radius: ${
-            cardRect.isRounded ? "4px" : "2px"
-          };`
-        : "";
+        : "none";
       const iconPrefix = leftIcon ? `${leftIcon.svgHtml}` : "";
 
       if (iconPrefix) {
         output.push(`
-          <div style="display: flex; align-items: center; gap: 8px; border-bottom: ${borderBottomCss}; padding-bottom: 4px; margin-top: 20px; margin-bottom: 10px; ${bgCss}">
+          <div style="display: flex; align-items: center; gap: 8px; border-bottom: ${borderBottomCss}; padding-bottom: 4px; margin-top: 18px; margin-bottom: 10px;">
             ${iconPrefix}
             <h2 style="font-size: ${Math.max(13, Math.round(first.fontSize * 1.05))}px; font-weight: ${
           first.fontWeight || 700
-        }; font-family: ${first.fontFamily}; color: ${
-          first.color || "#111111"
-        }; margin: 0; letter-spacing: 0.6px;">${escapeHtml(fullLineStr)}</h2>
+        }; font-family: ${first.fontFamily}; font-style: ${
+          first.isItalic ? "italic" : "normal"
+        }; color: ${first.color || "#111111"}; margin: 0; letter-spacing: 0.5px;">${escapeHtml(
+          fullLineStr
+        )}</h2>
           </div>
         `);
       } else {
         output.push(`
           <h2 style="font-size: ${Math.max(13, Math.round(first.fontSize * 1.05))}px; font-weight: ${
           first.fontWeight || 700
-        }; font-family: ${first.fontFamily}; color: ${
+        }; font-family: ${first.fontFamily}; font-style: ${
+          first.isItalic ? "italic" : "normal"
+        }; color: ${
           first.color || "#111111"
-        }; border-bottom: ${borderBottomCss}; padding-bottom: 4px; margin-top: 20px; margin-bottom: 10px; letter-spacing: 0.6px; ${bgCss}">
+        }; border-bottom: ${borderBottomCss}; padding-bottom: 4px; margin-top: 18px; margin-bottom: 10px; letter-spacing: 0.5px;">
             ${escapeHtml(fullLineStr)}
           </h2>
         `);
@@ -1275,32 +1718,13 @@ function renderPageBuckets(
       continue;
     }
 
-    // Standalone horizontal divider line above this row
-    const standaloneLineAbove = pdfLines.find(
-      (l) =>
-        !l.used &&
-        l.type === "h" &&
-        l.y1 < bucket.y - 8 &&
-        l.y1 >= (i > 0 ? buckets[i - 1].y + 4 : 0) &&
-        l.x2 - l.x1 > 80
-    );
-    if (standaloneLineAbove) {
-      standaloneLineAbove.used = true;
-      output.push(
-        `<hr class="doc-divider" style="border: none; border-top: ${Math.max(
-          1,
-          standaloneLineAbove.thickness
-        )}px ${standaloneLineAbove.dashStyle} ${standaloneLineAbove.color}; margin: 10px 0;" />`
-      );
-    }
-
-    // 2-column split (Title left, Date/Value right)
-    if (bucket.items.length === 2 && bucket.items[1].x - bucket.items[0].x > 100) {
+    // 2-column split (Title left, Date right)
+    if (!cardRect && bucket.items.length === 2 && bucket.items[1].x - bucket.items[0].x > 100) {
       const left = bucket.items[0];
       const right = bucket.items[1];
       output.push(`
         <div style="display: flex; justify-content: space-between; align-items: baseline; margin-top: 10px; margin-bottom: 2px;">
-          <div>${renderRunHtml(left)}</div>
+          <div>${renderRunHtml(left)}${inlineSuffixHtml}</div>
           <div style="text-align: right;">${renderRunHtml(right)}</div>
         </div>
       `);
@@ -1309,7 +1733,7 @@ function renderPageBuckets(
     }
 
     // 3-column split
-    if (bucket.items.length === 3 && bucket.items[2].x - bucket.items[0].x > 160) {
+    if (!cardRect && bucket.items.length === 3 && bucket.items[2].x - bucket.items[0].x > 160) {
       output.push(`
         <div style="display: flex; justify-content: space-between; align-items: center; padding: 3px 0;">
           <span style="width: 45%;">${renderRunHtml(bucket.items[0])}</span>
@@ -1322,7 +1746,7 @@ function renderPageBuckets(
     }
 
     // 4-column split
-    if (bucket.items.length === 4 && bucket.items[3].x - bucket.items[0].x > 180) {
+    if (!cardRect && bucket.items.length === 4 && bucket.items[3].x - bucket.items[0].x > 180) {
       output.push(`
         <div style="display: flex; justify-content: space-between; align-items: center; padding: 3px 0;">
           <span style="width: 25%;">${renderRunHtml(bucket.items[0])}</span>
@@ -1335,19 +1759,20 @@ function renderPageBuckets(
       continue;
     }
 
-    // Card/badge background enclosing line
-    const boxStyle = cardRect
-      ? (() => {
-          cardRect.used = true;
-          const b = cardRect.strokeColor
-            ? `border: ${cardRect.strokeWidth || 1}px solid ${cardRect.strokeColor};`
-            : "";
-          const bg = cardRect.fillColor ? `background-color: ${cardRect.fillColor};` : "";
-          return `${bg} ${b} padding: 6px 10px; border-radius: ${cardRect.isRounded ? "6px" : "2px"}; margin: 6px 0;`;
-        })()
-      : "";
+    // Callout / Card / Box enclosing text
+    let boxStyle = "";
+    if (cardRect) {
+      cardRect.used = true;
+      const b = cardRect.strokeColor
+        ? `border: ${Math.max(1, cardRect.strokeWidth || 1)}px solid ${cardRect.strokeColor};`
+        : "";
+      const bg = cardRect.fillColor ? `background-color: ${cardRect.fillColor};` : "";
+      boxStyle = `${bg} ${b} padding: 10px 14px; border-radius: ${
+        cardRect.isRounded ? "6px" : "2px"
+      }; margin: 8px 0;`;
+    }
 
-    const lineHtml = bucket.items.map((it) => renderRunHtml(it)).join(" ");
+    const lineHtml = bucket.items.map((it) => renderRunHtml(it, Boolean(cardRect))).join(" ") + inlineSuffixHtml;
 
     if (leftIcon) {
       output.push(`
@@ -1374,4 +1799,7 @@ function renderPageBuckets(
 
     i++;
   }
+
+  // Flush any remaining tables, lines, images, and icons below the last text line
+  flushVisualsBeforeY(pageHeight + 100, prevY);
 }
