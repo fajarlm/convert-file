@@ -49,6 +49,7 @@ export const Workspace: React.FC<WorkspaceProps> = ({
     if (typeof window !== "undefined") {
       const el = document.createElement("div");
       el.innerHTML = newHtml;
+      el.querySelectorAll("style, script").forEach((node) => node.remove());
       plain = el.innerText || el.textContent || "";
     }
     setDoc((prev) => ({

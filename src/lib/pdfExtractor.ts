@@ -85,10 +85,13 @@ interface ClusteredSvgIcon {
 }
 
 interface RectTableBlock {
+  left: number;
+  right: number;
   top: number;
   bottom: number;
   html: string;
   rectIndices: number[];
+  consumedItems: Set<PdfVisualItem>;
 }
 
 function escapeHtml(str: string): string {
@@ -279,6 +282,25 @@ function applyPoint(m: number[], px: number, py: number, pageHeight: number): [n
   const x = m[0] * px + m[2] * py + m[4];
   const y = pageHeight - (m[1] * px + m[3] * py + m[5]);
   return [x, y];
+}
+
+function extractMatrix6(args: unknown[] | undefined): number[] | null {
+  if (!args || args.length === 0) return null;
+  if (args.length === 6 && typeof args[0] === "number") {
+    return args.map(Number);
+  }
+  const first = args[0] as ArrayLike<number> | undefined;
+  if (first && typeof first === "object" && "length" in first && first.length === 6) {
+    return [
+      Number(first[0]),
+      Number(first[1]),
+      Number(first[2]),
+      Number(first[3]),
+      Number(first[4]),
+      Number(first[5]),
+    ];
+  }
+  return null;
 }
 
 /**
@@ -543,6 +565,35 @@ function renderRunHtml(it: PdfVisualItem, suppressBg = false): string {
 }
 
 /**
+ * Join inline PDF text runs preserving real spacing based on exact horizontal gap
+ * between adjacent items (no fake extra spaces in split words, no lost column gaps).
+ */
+function joinBucketItemsHtml(items: PdfVisualItem[], suppressBg = false): string {
+  if (items.length === 0) return "";
+  const sorted = [...items].sort((a, b) => a.x - b.x);
+  let html = renderRunHtml(sorted[0], suppressBg);
+  for (let i = 1; i < sorted.length; i++) {
+    const prev = sorted[i - 1];
+    const curr = sorted[i];
+    const gap = curr.x - (prev.x + (prev.width || 0));
+    const refSize = Math.max(prev.fontSize, curr.fontSize, 8);
+    const prevEndsSpace = /\s$/.test(prev.str);
+    const currStartsSpace = /^\s/.test(curr.str);
+    let sep = "";
+    if (!prevEndsSpace && !currStartsSpace) {
+      if (gap >= refSize * 1.4) {
+        const spacerPx = Math.min(80, Math.max(10, Math.round(gap * 0.9)));
+        sep = `<span style="display:inline-block;width:${spacerPx}px;">&nbsp;</span>`;
+      } else if (gap >= refSize * 0.14) {
+        sep = " ";
+      }
+    }
+    html += sep + renderRunHtml(curr, suppressBg);
+  }
+  return html;
+}
+
+/**
  * Detect genuine tables built from adjacent rectangle cells (common in Word, Excel, ReportLab, pdf-lib PDFs).
  */
 function detectRectTables(
@@ -594,6 +645,9 @@ function detectRectTables(
 
     if (cluster.length >= 2) {
       const allIndices: number[] = [];
+      const consumedItems = new Set<PdfVisualItem>();
+      let tableLeft = Infinity;
+      let tableRight = -Infinity;
       const firstRowRects = cluster[0].rectIndices.map((idx) => pdfRects[idx]);
       const totalTableW = firstRowRects.reduce((acc, r) => acc + r.width, 0) || 500;
 
@@ -604,16 +658,21 @@ function detectRectTables(
               allIndices.push(rectIdx);
               const cellRect = pdfRects[rectIdx];
               cellRect.used = true;
+              tableLeft = Math.min(tableLeft, cellRect.left);
+              tableRight = Math.max(tableRight, cellRect.right);
 
               const cellItems = rawItems
                 .filter(
                   (it) =>
+                    !consumedItems.has(it) &&
                     it.x >= cellRect.left - 3 &&
                     it.x <= cellRect.right + 3 &&
                     it.y >= cellRect.top - 2 &&
                     it.y <= cellRect.bottom + 6
                 )
                 .sort((a, b) => (Math.abs(a.y - b.y) > 3 ? a.y - b.y : a.x - b.x));
+
+              cellItems.forEach((it) => consumedItems.add(it));
 
               const bgCss = cellRect.fillColor
                 ? `background-color: ${cellRect.fillColor};`
@@ -624,7 +683,7 @@ function detectRectTables(
               const widthPct = ((cellRect.width / totalTableW) * 100).toFixed(1);
               const tag = rIdx === 0 && (cellItems.some((c) => c.isBold) || cellRect.fillColor) ? "th" : "td";
 
-              const contentHtml = cellItems.map((it) => renderRunHtml(it, true)).join(" ");
+              const contentHtml = joinBucketItemsHtml(cellItems, true);
               return `<${tag} style="${bgCss} ${borderCss} width: ${widthPct}%; padding: 7px 10px; text-align: left; vertical-align: middle;">${contentHtml}</${tag}>`;
             })
             .join("");
@@ -635,9 +694,12 @@ function detectRectTables(
       const tableTop = cluster[0].top;
       const tableBottom = cluster[cluster.length - 1].bottom;
       tables.push({
+        left: Number.isFinite(tableLeft) ? tableLeft : 0,
+        right: Number.isFinite(tableRight) ? tableRight : 500,
         top: tableTop,
         bottom: tableBottom,
         rectIndices: allIndices,
+        consumedItems,
         html: `<table style="width: 100%; border-collapse: collapse; margin: 14px 0; table-layout: fixed;"><tbody>${rowsHtml}</tbody></table>`,
       });
     }
@@ -680,7 +742,7 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
     const pdfDots: Array<{ x: number; y: number; size: number; color: string }> = [];
     const pdfRects: PdfRect[] = [];
     const pdfVectorPaths: PdfVectorPath[] = [];
-    const textDrawEvents: Array<{ color: string; x: number; y: number }> = [];
+    const textDrawEvents: Array<{ color: string; x: number; y: number; ch: string }> = [];
     let pageBgColor = "#ffffff";
 
     let opList: { fnArray: number[]; argsArray: unknown[] } | null = null;
@@ -695,6 +757,8 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
         lineDash: number[];
         isCircularClip: boolean;
         textMatrix: number[];
+        textLineMatrix: number[];
+        textLeading: number;
       }
 
       const stateStack: GState[] = [];
@@ -706,6 +770,8 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
         lineDash: [],
         isCircularClip: false,
         textMatrix: [1, 0, 0, 1, 0, 0],
+        textLineMatrix: [1, 0, 0, 1, 0, 0],
+        textLeading: 0,
       };
 
       const cloneState = (s: GState): GState => ({
@@ -716,6 +782,8 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
         lineDash: [...s.lineDash],
         isCircularClip: s.isCircularClip,
         textMatrix: [...s.textMatrix],
+        textLineMatrix: [...s.textLineMatrix],
+        textLeading: s.textLeading,
       });
 
       let lastPathHadCurves = false;
@@ -732,13 +800,15 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
             state = stateStack.pop()!;
           }
         } else if (fn === pdfjsLib.OPS.transform) {
-          if (args && args.length === 6) {
-            state.matrix = multiplyTransforms(state.matrix, args as number[]);
+          const tm = extractMatrix6(args);
+          if (tm) {
+            state.matrix = multiplyTransforms(state.matrix, tm);
           }
         } else if (fn === pdfjsLib.OPS.paintFormXObjectBegin) {
           stateStack.push(cloneState(state));
-          if (Array.isArray(args?.[0]) && (args[0] as number[]).length === 6) {
-            state.matrix = multiplyTransforms(state.matrix, args[0] as number[]);
+          const formM = extractMatrix6(args);
+          if (formM) {
+            state.matrix = multiplyTransforms(state.matrix, formM);
           }
         } else if (fn === pdfjsLib.OPS.paintFormXObjectEnd) {
           if (stateStack.length > 0) {
@@ -767,33 +837,84 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
           if (Array.isArray(args?.[0])) {
             state.lineDash = (args[0] as number[]).map(Number);
           }
+        } else if (fn === pdfjsLib.OPS.beginText) {
+          state.textMatrix = [1, 0, 0, 1, 0, 0];
+          state.textLineMatrix = [1, 0, 0, 1, 0, 0];
         } else if (fn === pdfjsLib.OPS.setTextMatrix) {
-          if (args && args.length === 6) {
-            state.textMatrix = args.map(Number);
+          const tm = extractMatrix6(args);
+          if (tm) {
+            state.textMatrix = tm;
+            state.textLineMatrix = [...tm];
           }
-        } else if (fn === pdfjsLib.OPS.moveText || fn === pdfjsLib.OPS.setLeadingMoveText) {
+        } else if (fn === pdfjsLib.OPS.setLeading) {
+          const lead = Number(args?.[0]);
+          if (!Number.isNaN(lead)) state.textLeading = lead;
+        } else if (fn === pdfjsLib.OPS.setLeadingMoveText) {
           if (args && args.length >= 2) {
-            state.textMatrix = multiplyTransforms(state.textMatrix, [
-              1,
-              0,
-              0,
-              1,
-              Number(args[0]) || 0,
-              Number(args[1]) || 0,
-            ]);
+            const tx = Number(args[0]) || 0;
+            const ty = Number(args[1]) || 0;
+            state.textLeading = -ty;
+            state.textLineMatrix = multiplyTransforms(state.textLineMatrix, [1, 0, 0, 1, tx, ty]);
+            state.textMatrix = [...state.textLineMatrix];
           }
+        } else if (fn === pdfjsLib.OPS.moveText) {
+          if (args && args.length >= 2) {
+            const tx = Number(args[0]) || 0;
+            const ty = Number(args[1]) || 0;
+            state.textLineMatrix = multiplyTransforms(state.textLineMatrix, [1, 0, 0, 1, tx, ty]);
+            state.textMatrix = [...state.textLineMatrix];
+          }
+        } else if (fn === pdfjsLib.OPS.nextLine) {
+          state.textLineMatrix = multiplyTransforms(state.textLineMatrix, [
+            1,
+            0,
+            0,
+            1,
+            0,
+            -state.textLeading,
+          ]);
+          state.textMatrix = [...state.textLineMatrix];
         } else if (
           fn === pdfjsLib.OPS.showText ||
           fn === pdfjsLib.OPS.showSpacedText ||
           fn === pdfjsLib.OPS.nextLineShowText ||
           fn === pdfjsLib.OPS.nextLineSetSpacingShowText
         ) {
+          if (
+            fn === pdfjsLib.OPS.nextLineShowText ||
+            fn === pdfjsLib.OPS.nextLineSetSpacingShowText
+          ) {
+            state.textLineMatrix = multiplyTransforms(state.textLineMatrix, [
+              1,
+              0,
+              0,
+              1,
+              0,
+              -state.textLeading,
+            ]);
+            state.textMatrix = [...state.textLineMatrix];
+          }
           const combined = multiplyTransforms(state.matrix, state.textMatrix);
-          textDrawEvents.push({
-            color: state.fillColor !== "transparent" ? state.fillColor : "#111111",
-            x: combined[4],
-            y: pageH - combined[5],
-          });
+          let ch = "";
+          if (Array.isArray(args?.[0])) {
+            const txt = (args[0] as unknown[])
+              .map((g) =>
+                g && typeof g === "object" && "unicode" in g
+                  ? String((g as { unicode?: string }).unicode ?? "")
+                  : ""
+              )
+              .join("")
+              .trim();
+            ch = txt ? txt[0] : "";
+          }
+          if (ch || !Array.isArray(args?.[0])) {
+            textDrawEvents.push({
+              color: state.fillColor !== "transparent" ? state.fillColor : "#111111",
+              x: combined[4],
+              y: pageH - combined[5],
+              ch,
+            });
+          }
         } else if (fn === pdfjsLib.OPS.clip || fn === pdfjsLib.OPS.eoClip) {
           if (lastPathHadCurves && lastPathIsSquareish) {
             state.isCircularClip = true;
@@ -1025,7 +1146,6 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
       { fontFamily?: string; ascent?: number; descent?: number }
     >;
     const rawItems: PdfVisualItem[] = [];
-    let fallbackEventIdx = 0;
 
     for (const rawItem of textContent.items) {
       if (!rawItem || typeof rawItem !== "object") continue;
@@ -1059,26 +1179,26 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
 
       let color = "#111111";
       if (textDrawEvents.length > 0) {
-        let bestEvent = textDrawEvents[fallbackEventIdx];
-        let bestDist = Infinity;
-        for (
-          let k = Math.max(0, fallbackEventIdx - 10);
-          k < Math.min(textDrawEvents.length, fallbackEventIdx + 25);
-          k++
-        ) {
+        const firstChar = item.str.trim()[0] || "";
+        const maxDy = Math.max(5, fontSize * 0.5);
+        let bestEvent: (typeof textDrawEvents)[number] | null = null;
+        let bestScore = Infinity;
+        for (let k = 0; k < textDrawEvents.length; k++) {
           const ev = textDrawEvents[k];
-          const dist = Math.hypot(ev.x - x, ev.y - y);
-          if (dist < bestDist) {
-            bestDist = dist;
+          const dy = Math.abs(ev.y - y);
+          if (dy > maxDy) continue;
+          const dx = Math.abs(ev.x - x);
+          if (dx > 16) continue;
+          const charPenalty = firstChar && ev.ch && ev.ch !== firstChar ? 10 : 0;
+          const score = dy * 3 + dx + charPenalty;
+          if (score < bestScore) {
+            bestScore = score;
             bestEvent = ev;
           }
         }
-        if (bestDist < 40 && bestEvent) {
+        if (bestEvent) {
           color = bestEvent.color;
-        } else if (textDrawEvents[fallbackEventIdx]) {
-          color = textDrawEvents[fallbackEventIdx].color;
         }
-        fallbackEventIdx++;
       }
 
       const enclosingRect = pdfRects.find(
@@ -1169,11 +1289,11 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
 
     // Detect Rectangle-based Tables BEFORE line bucketing consumes cells
     const rectTables = detectRectTables(pdfRects, rawItems);
+    const tableConsumedItems = new Set<PdfVisualItem>();
+    rectTables.forEach((tb) => tb.consumedItems.forEach((it) => tableConsumedItems.add(it)));
 
-    const isInsideRectTable = (it: PdfVisualItem) =>
-      rectTables.some((tb) => it.y >= tb.top - 2 && it.y <= tb.bottom + 6);
-
-    const nonTableItems = rawItems.filter((it) => !isInsideRectTable(it));
+    // Only exclude items actually placed inside a rendered table cell (ZERO dropped text!)
+    const nonTableItems = rawItems.filter((it) => !tableConsumedItems.has(it));
 
     // Group non-table items into horizontal line buckets
     const lineBuckets: Array<{ y: number; items: PdfVisualItem[] }> = [];
@@ -1194,49 +1314,81 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
     allPageTexts.push(fullTextLines.map((l) => l.str).join(" "));
 
     // 4. Reconstruct Visual Page Sheet
+    // Special case: Full-page scanned / image-only PDF (e.g. Canva raster export) -> render full-bleed!
+    const isScannedPage =
+      rawItems.length === 0 &&
+      pageImages.length === 1 &&
+      pageImages[0].width >= pageW * 0.7 &&
+      pageImages[0].height >= pageH * 0.7;
+
+    if (isScannedPage) {
+      const scanImg = pageImages[0];
+      pageSheetsHtml.push(`
+        <div class="pdf-page-sheet doc-page-sheet" style="width: 100%; max-width: 794px; margin: 0 auto 32px auto; background-color: ${pageBgColor}; padding: 0; box-shadow: 0 4px 20px rgba(0,0,0,0.12); border-radius: 4px; box-sizing: border-box; overflow: hidden; position: relative;">
+          <img class="resizable-doc-img" src="${scanImg.dataUrl}" alt="Halaman PDF ${pageNum}" style="width: 100%; height: auto; display: block; cursor: pointer;" />
+        </div>
+      `);
+      continue;
+    }
+
     const pageElements: string[] = [];
     const profileImg = pageImages.find((img) => img.isHeader);
 
-    // Check top header region (y < 145)
+    // Check top header region dynamically
     const headerRows = lineBuckets.filter((b) => b.y < 145);
     const headerItems = headerRows.flatMap((r) => r.items);
     const headerBgRect = pdfRects.find(
       (r) => !r.used && r.top < 120 && r.bottom <= 185 && r.width > pageW * 0.45 && r.fillColor
     );
 
-    const contactItems = headerItems
-      .filter(
-        (it) =>
-          it.x >= 280 &&
-          (it.str.includes("@") ||
-            it.str.includes("+") ||
-            it.str.includes(".com") ||
-            it.str.toLowerCase().includes("linkedin") ||
-            it.str.toLowerCase().includes("portofolio") ||
-            it.str.toLowerCase().includes("github") ||
-            it.str.toLowerCase().includes("indonesia") ||
-            !!it.url)
-      )
+    // True 2-column CV header: >= 2 distinct vertical rows on the RIGHT half (x >= 50% width),
+    // each having ONLY 1 item (so horizontal bars like "Location: X Phone: Y Email: Z" stay normal body!)
+    const rightSingleItemRows = headerRows.filter((b) => {
+      const rightOnly = b.items.filter((it) => it.x >= pageW * 0.50);
+      const leftOnly = b.items.filter((it) => it.x < pageW * 0.50);
+      return rightOnly.length === 1 && leftOnly.length <= 2;
+    });
+    const stackedRightContacts = rightSingleItemRows
+      .flatMap((b) => b.items.filter((it) => it.x >= pageW * 0.50))
       .sort((a, b) => a.y - b.y);
-
-    const isCvHeader = pageNum === 1 && contactItems.length >= 2;
+    const hasLeftNameOrPhoto =
+      Boolean(profileImg) || headerItems.some((it) => it.x < pageW * 0.5 && it.fontSize >= 15);
+    const isCvHeader =
+      pageNum === 1 &&
+      !headerBgRect &&
+      hasLeftNameOrPhoto &&
+      stackedRightContacts.length >= 2;
     const isBannerHeader =
       pageNum === 1 && !isCvHeader && Boolean(headerBgRect) && headerItems.length > 0;
 
-    let bodyStartY = 0;
+    const consumedHeaderItems = new Set<PdfVisualItem>();
 
     if (isCvHeader) {
-      if (headerBgRect) headerBgRect.used = true;
       if (profileImg) profileImg.used = true;
-      bodyStartY = 145;
+      const contactItems = stackedRightContacts;
+      contactItems.forEach((c) => consumedHeaderItems.add(c));
 
-      const nameItem = headerItems.find((it) => it.fontSize >= 16) || headerItems[0];
-      const roleItem = headerItems.find(
-        (it) => it !== nameItem && !contactItems.includes(it) && it.x < 280 && it.fontSize >= 9.5
-      );
+      const leftCandidates = headerItems
+        .filter((it) => !consumedHeaderItems.has(it) && it.x < pageW * 0.50)
+        .sort((a, b) => a.y - b.y);
+
+      const maxContactY = Math.max(...contactItems.map((c) => c.y));
+      const maxImgBottom = profileImg ? profileImg.y + profileImg.height : 0;
+      const cvBottomLimit = Math.max(maxContactY + 8, maxImgBottom + 8);
+
+      const cvLeftItems = leftCandidates.filter((it) => it.y <= cvBottomLimit);
+      const nameItem =
+        cvLeftItems.find((it) => it.fontSize >= 15) || cvLeftItems[0];
+      if (nameItem) consumedHeaderItems.add(nameItem);
+
+      const roleItems = cvLeftItems.filter((it) => it !== nameItem);
+      roleItems.forEach((r) => consumedHeaderItems.add(r));
+
       const headerMaxY = Math.max(
-        profileImg ? profileImg.y + profileImg.height : 0,
-        ...headerItems.map((it) => it.y)
+        maxImgBottom,
+        maxContactY,
+        nameItem?.y || 0,
+        ...roleItems.map((r) => r.y)
       );
 
       const headerLine = pdfLines.find(
@@ -1244,7 +1396,7 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
           !l.used &&
           l.type === "h" &&
           l.y1 >= headerMaxY - 4 &&
-          l.y1 <= headerMaxY + 24 &&
+          l.y1 <= headerMaxY + 26 &&
           l.x2 - l.x1 > pageW * 0.4
       );
       if (headerLine) headerLine.used = true;
@@ -1309,14 +1461,20 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
       const headerBorderStyle = headerLine
         ? `${Math.max(1, headerLine.thickness)}px ${headerLine.dashStyle} ${headerLine.color}`
         : "1px dotted #888888";
-      const headerBgStyle = headerBgRect?.fillColor
-        ? `background-color: ${headerBgRect.fillColor}; padding: 18px 20px; border-radius: ${
-            headerBgRect.isRounded ? "8px" : "2px"
-          };`
-        : "";
+
+      const roleLinesHtml = roleItems
+        .map(
+          (r) =>
+            `<div style="font-size: ${Math.max(11.5, r.fontSize)}px; font-weight: ${
+              r.fontWeight || 500
+            }; font-style: ${r.isItalic ? "italic" : "normal"}; font-family: ${
+              r.fontFamily
+            }; color: ${r.color || "#555555"}; margin-top: 2px;">${escapeHtml(r.str)}</div>`
+        )
+        .join("");
 
       pageElements.push(`
-        <div class="pdf-cv-header" style="display: flex; justify-content: space-between; align-items: flex-start; gap: 24px; padding-bottom: 20px; border-bottom: ${headerBorderStyle}; margin-bottom: 20px; ${headerBgStyle}">
+        <div class="pdf-cv-header" style="display: flex; justify-content: space-between; align-items: flex-start; gap: 24px; padding-bottom: 20px; border-bottom: ${headerBorderStyle}; margin-bottom: 20px;">
           <div style="display: flex; align-items: flex-start; gap: 20px;">
             ${photoHtml}
             <div>
@@ -1326,20 +1484,8 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
         nameItem?.fontFamily || "inherit"
       }; color: ${nameItem?.color || "#111111"}; margin: 0 0 4px 0; letter-spacing: -0.2px; ${
         (nameItem?.str?.length || 0) <= 28 ? "white-space: nowrap;" : ""
-      }">${escapeHtml(
-        nameItem?.str || ""
-      )}</h1>
-              ${
-                roleItem
-                  ? `<div style="font-size: ${Math.max(12.5, roleItem.fontSize)}px; font-weight: ${
-                      roleItem.fontWeight || 500
-                    }; font-style: ${roleItem.isItalic ? "italic" : "normal"}; font-family: ${
-                      roleItem.fontFamily
-                    }; color: ${roleItem.color || "#555555"}; margin-top: 2px;">${escapeHtml(
-                      roleItem.str
-                    )}</div>`
-                  : ""
-              }
+      }">${escapeHtml(nameItem?.str || "")}</h1>
+              ${roleLinesHtml}
             </div>
           </div>
           ${contactsHtml}
@@ -1347,11 +1493,11 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
       `);
     } else if (isBannerHeader && headerBgRect) {
       headerBgRect.used = true;
-      bodyStartY = headerBgRect.bottom + 4;
 
       const bannerItems = lineBuckets.filter(
         (b) => b.y >= headerBgRect.top - 2 && b.y <= headerBgRect.bottom + 4
       );
+      bannerItems.forEach((b) => b.items.forEach((it) => consumedHeaderItems.add(it)));
       const bannerImages = pageImages.filter(
         (img) => img.y >= headerBgRect.top - 10 && img.y <= headerBgRect.bottom + 10
       );
@@ -1375,8 +1521,7 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
 
       const bannerTextHtml = bannerItems
         .map((b, idx) => {
-          b.items.sort((a, c) => a.x - c.x);
-          const lineRuns = b.items.map((it) => renderRunHtml(it, true)).join(" ");
+          const lineRuns = joinBucketItemsHtml(b.items, true);
           return idx === 0
             ? `<div style="margin: 0 0 4px 0;">${lineRuns}</div>`
             : `<div style="margin: 2px 0;">${lineRuns}</div>`;
@@ -1409,10 +1554,19 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
       `);
     }
 
-    const bodyBuckets = lineBuckets.filter((b) => b.y >= bodyStartY);
+    // Build bodyBuckets from EVERY item NOT consumed by CV header or banner header (ZERO dropped text!)
+    const bodyBuckets: Array<{ y: number; items: PdfVisualItem[] }> = [];
+    for (const bucket of lineBuckets) {
+      const remaining = bucket.items.filter((it) => !consumedHeaderItems.has(it));
+      if (remaining.length > 0) {
+        bodyBuckets.push({ y: bucket.y, items: remaining });
+      }
+    }
+
     renderPageBuckets(
       bodyBuckets,
       pageElements,
+      pageW,
       pageH,
       pdfLines,
       pdfRects,
@@ -1438,6 +1592,7 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
 function renderPageBuckets(
   buckets: Array<{ y: number; items: PdfVisualItem[] }>,
   output: string[],
+  pageWidth: number,
   pageHeight: number,
   pdfLines: PdfLine[],
   pdfRects: PdfRect[],
@@ -1687,6 +1842,15 @@ function renderPageBuckets(
         ? `${Math.max(1, underline.thickness)}px ${underline.dashStyle} ${underline.color}`
         : "none";
       const iconPrefix = leftIcon ? `${leftIcon.svgHtml}` : "";
+      const isCenteredHeading =
+        bucket.items.length === 1 &&
+        bucket.y < 100 &&
+        Math.abs(first.x + first.width / 2 - pageWidth / 2) < 60 &&
+        first.x > pageWidth * 0.12;
+      const headingContentHtml =
+        bucket.items.some((it) => Boolean(it.url)) || bucket.items.length > 1
+          ? joinBucketItemsHtml(bucket.items, true) + inlineSuffixHtml
+          : escapeHtml(fullLineStr) + inlineSuffixHtml;
 
       if (iconPrefix) {
         output.push(`
@@ -1696,9 +1860,7 @@ function renderPageBuckets(
           first.fontWeight || 700
         }; font-family: ${first.fontFamily}; font-style: ${
           first.isItalic ? "italic" : "normal"
-        }; color: ${first.color || "#111111"}; margin: 0; letter-spacing: 0.5px;">${escapeHtml(
-          fullLineStr
-        )}</h2>
+        }; color: ${first.color || "#111111"}; margin: 0; letter-spacing: 0.5px;">${headingContentHtml}</h2>
           </div>
         `);
       } else {
@@ -1707,10 +1869,10 @@ function renderPageBuckets(
           first.fontWeight || 700
         }; font-family: ${first.fontFamily}; font-style: ${
           first.isItalic ? "italic" : "normal"
-        }; color: ${
-          first.color || "#111111"
-        }; border-bottom: ${borderBottomCss}; padding-bottom: 4px; margin-top: 18px; margin-bottom: 10px; letter-spacing: 0.5px;">
-            ${escapeHtml(fullLineStr)}
+        }; color: ${first.color || "#111111"}; ${
+          isCenteredHeading ? "text-align: center;" : ""
+        } border-bottom: ${borderBottomCss}; padding-bottom: 4px; margin-top: 18px; margin-bottom: 10px; letter-spacing: 0.5px;">
+            ${headingContentHtml}
           </h2>
         `);
       }
@@ -1759,20 +1921,50 @@ function renderPageBuckets(
       continue;
     }
 
-    // Callout / Card / Box enclosing text
-    let boxStyle = "";
+    // Callout / Card / Box enclosing one or multiple consecutive lines
     if (cardRect) {
       cardRect.used = true;
+      const cardLines = [bucket];
+      let k = i + 1;
+      while (k < buckets.length) {
+        const nb = buckets[k];
+        if (nb.y >= cardRect.top - 2 && nb.y <= cardRect.bottom + 8) {
+          cardLines.push(nb);
+          k++;
+        } else {
+          break;
+        }
+      }
       const b = cardRect.strokeColor
         ? `border: ${Math.max(1, cardRect.strokeWidth || 1)}px solid ${cardRect.strokeColor};`
         : "";
       const bg = cardRect.fillColor ? `background-color: ${cardRect.fillColor};` : "";
-      boxStyle = `${bg} ${b} padding: 10px 14px; border-radius: ${
+      const boxLinesHtml = cardLines
+        .map(
+          (cb, idx) =>
+            `<div style="margin: ${idx === 0 ? "0" : "4px 0 0 0"}; line-height: 1.5;">${
+              joinBucketItemsHtml(cb.items, true) + (idx === 0 ? inlineSuffixHtml : "")
+            }</div>`
+        )
+        .join("");
+      output.push(`
+        <div style="${bg} ${b} padding: 10px 14px; border-radius: ${
         cardRect.isRounded ? "6px" : "2px"
-      }; margin: 8px 0;`;
+      }; margin: 8px 0;">
+          ${boxLinesHtml}
+        </div>
+      `);
+      prevY = cardLines[cardLines.length - 1].y;
+      i = k;
+      continue;
     }
 
-    const lineHtml = bucket.items.map((it) => renderRunHtml(it, Boolean(cardRect))).join(" ") + inlineSuffixHtml;
+    const isCenteredLine =
+      bucket.items.length === 1 &&
+      bucket.y < 110 &&
+      Math.abs(first.x + first.width / 2 - pageWidth / 2) < 70 &&
+      first.x > pageWidth * 0.08;
+    const lineHtml = joinBucketItemsHtml(bucket.items, false) + inlineSuffixHtml;
 
     if (leftIcon) {
       output.push(`
@@ -1791,7 +1983,9 @@ function renderPageBuckets(
       `);
     } else {
       output.push(`
-        <p style="margin: 4px 0 6px 0; line-height: 1.5; ${boxStyle}">
+        <p style="margin: 4px 0 6px 0; line-height: 1.5; ${
+          isCenteredLine ? "text-align: center;" : ""
+        }">
           ${lineHtml}
         </p>
       `);

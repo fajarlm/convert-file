@@ -229,72 +229,81 @@ function normalizeContactRowsForExport(html: string): string {
   const temp = document.createElement("div");
   temp.innerHTML = html;
 
-  // 1. Convert any legacy flex contact rows into table format
+  // 1. Convert ONLY genuine leaf flex contact rows (direct [svg, a|span]) into table format.
+  // NEVER replace compound containers like .pdf-cv-header, .pdf-banner-header, or multi-block flex rows!
   const flexRows = temp.querySelectorAll<HTMLElement>(
     "div[style*='display: flex'], div[style*='display:flex']"
   );
   flexRows.forEach((row) => {
-    const svg = row.querySelector("svg");
-    const linkOrSpan = row.querySelector("a, span");
-    if (svg && linkOrSpan && row.children.length === 2 && !row.closest("table")) {
-      const isHeaderOrContact =
-        row.closest(".pdf-cv-header") ||
-        row.closest("div[style*='min-width: 200px']") ||
-        svg.getAttribute("width") === "13" ||
-        svg.getAttribute("height") === "13" ||
-        linkOrSpan.textContent?.includes("@") ||
-        linkOrSpan.textContent?.includes("+") ||
-        linkOrSpan.textContent?.toLowerCase().includes("linkedin") ||
-        linkOrSpan.textContent?.toLowerCase().includes("portofolio");
-
-      if (isHeaderOrContact) {
-        svg.style.display = "block";
-        svg.style.margin = "0 auto";
-
-        const table = document.createElement("table");
-        table.className = "pdf-contact-row";
-        table.setAttribute(
-          "style",
-          "border: none !important; border-collapse: collapse !important; margin: 0 0 3px 0 !important; padding: 0 !important; width: auto !important; background: transparent !important; line-height: 1 !important;"
-        );
-
-        const tbody = document.createElement("tbody");
-        tbody.setAttribute("style", "border: none !important; background: transparent !important;");
-
-        const tr = document.createElement("tr");
-        tr.setAttribute(
-          "style",
-          "border: none !important; background: transparent !important; height: 16px !important;"
-        );
-
-        const tdIcon = document.createElement("td");
-        tdIcon.className = "pdf-contact-cell";
-        tdIcon.setAttribute(
-          "style",
-          "border: none !important; padding: 0 8px 0 0 !important; vertical-align: middle !important; width: 16px !important; height: 16px !important; text-align: center !important; background: transparent !important; line-height: 1 !important;"
-        );
-        tdIcon.appendChild(svg.cloneNode(true));
-
-        const tdText = document.createElement("td");
-        tdText.className = "pdf-contact-cell";
-        tdText.setAttribute(
-          "style",
-          "border: none !important; padding: 0 !important; vertical-align: middle !important; font-size: 12px !important; line-height: 16px !important; height: 16px !important; color: #111111 !important; background: transparent !important; white-space: nowrap !important;"
-        );
-        const textClone = linkOrSpan.cloneNode(true) as HTMLElement;
-        textClone.style.display = "inline-block";
-        textClone.style.verticalAlign = "middle";
-        textClone.style.lineHeight = "16px";
-        tdText.appendChild(textClone);
-
-        tr.appendChild(tdIcon);
-        tr.appendChild(tdText);
-        tbody.appendChild(tr);
-        table.appendChild(tbody);
-
-        row.parentNode?.replaceChild(table, row);
-      }
+    if (
+      row.classList.contains("pdf-cv-header") ||
+      row.classList.contains("pdf-banner-header") ||
+      row.classList.contains("doc-vector-row") ||
+      row.classList.contains("pdf-page-sheet") ||
+      row.classList.contains("doc-page-sheet") ||
+      row.closest("table")
+    ) {
+      return;
     }
+    if (row.children.length !== 2) return;
+    // Skip any flex row that contains nested blocks/images/tables/headings
+    if (row.querySelector("div, h1, h2, h3, h4, p, table, img, ul, ol")) return;
+    if (row.querySelectorAll("svg").length !== 1) return;
+
+    const firstChild = row.children[0] as HTMLElement;
+    const secondChild = row.children[1] as HTMLElement;
+    const firstTag = firstChild.tagName.toLowerCase();
+    const secondTag = secondChild.tagName.toLowerCase();
+    if (firstTag !== "svg" || (secondTag !== "a" && secondTag !== "span")) return;
+
+    const svg = firstChild;
+    const linkOrSpan = secondChild;
+
+    svg.style.display = "block";
+    svg.style.margin = "0 auto";
+
+    const table = document.createElement("table");
+    table.className = "pdf-contact-row";
+    table.setAttribute(
+      "style",
+      "border: none !important; border-collapse: collapse !important; margin: 0 0 3px 0 !important; padding: 0 !important; width: auto !important; background: transparent !important; line-height: 1 !important;"
+    );
+
+    const tbody = document.createElement("tbody");
+    tbody.setAttribute("style", "border: none !important; background: transparent !important;");
+
+    const tr = document.createElement("tr");
+    tr.setAttribute(
+      "style",
+      "border: none !important; background: transparent !important; height: 16px !important;"
+    );
+
+    const tdIcon = document.createElement("td");
+    tdIcon.className = "pdf-contact-cell";
+    tdIcon.setAttribute(
+      "style",
+      "border: none !important; padding: 0 8px 0 0 !important; vertical-align: middle !important; width: 16px !important; height: 16px !important; text-align: center !important; background: transparent !important; line-height: 1 !important;"
+    );
+    tdIcon.appendChild(svg.cloneNode(true));
+
+    const tdText = document.createElement("td");
+    tdText.className = "pdf-contact-cell";
+    tdText.setAttribute(
+      "style",
+      "border: none !important; padding: 0 !important; vertical-align: middle !important; font-size: 12px !important; line-height: 16px !important; height: 16px !important; background: transparent !important; white-space: nowrap !important;"
+    );
+    const textClone = linkOrSpan.cloneNode(true) as HTMLElement;
+    textClone.style.display = "inline-block";
+    textClone.style.verticalAlign = "middle";
+    textClone.style.lineHeight = "16px";
+    tdText.appendChild(textClone);
+
+    tr.appendChild(tdIcon);
+    tr.appendChild(tdText);
+    tbody.appendChild(tr);
+    table.appendChild(tbody);
+
+    row.parentNode?.replaceChild(table, row);
   });
 
   // 2. Ensure all .pdf-contact-row tables have exact alignment styles
@@ -312,13 +321,12 @@ function normalizeContactRowsForExport(html: string): string {
       );
       cells[1].setAttribute(
         "style",
-        "border: none !important; padding: 0 !important; vertical-align: middle !important; font-size: 12px !important; line-height: 16px !important; height: 16px !important; background: transparent !important; white-space: nowrap !important;"
+        "border: none !important; padding: 0 !important; vertical-align: middle !important; background: transparent !important;"
       );
       const linkOrSpan = cells[1].querySelector<HTMLElement>("a, span");
-      if (linkOrSpan) {
+      if (linkOrSpan && !cells[1].closest("p")) {
         linkOrSpan.style.display = "inline-block";
         linkOrSpan.style.verticalAlign = "middle";
-        linkOrSpan.style.lineHeight = "16px";
       }
     }
   });
@@ -326,44 +334,99 @@ function normalizeContactRowsForExport(html: string): string {
   return temp.innerHTML;
 }
 
+async function waitForImagesReady(container: HTMLElement): Promise<void> {
+  const imgs = Array.from(container.querySelectorAll<HTMLImageElement>("img"));
+  if (imgs.length === 0) return;
+  await Promise.all(
+    imgs.map(async (img) => {
+      try {
+        if (!img.complete) {
+          await new Promise<void>((resolve) => {
+            const timeout = setTimeout(resolve, 2500);
+            img.addEventListener(
+              "load",
+              () => {
+                clearTimeout(timeout);
+                resolve();
+              },
+              { once: true }
+            );
+            img.addEventListener(
+              "error",
+              () => {
+                clearTimeout(timeout);
+                resolve();
+              },
+              { once: true }
+            );
+          });
+        }
+        if (typeof img.decode === "function") {
+          await img.decode().catch(() => {});
+        }
+      } catch {
+        // Ignore decode issues
+      }
+    })
+  );
+}
+
 const alignContactTablesOnClone = (clonedDoc: Document) => {
   const contactTables = clonedDoc.querySelectorAll<HTMLTableElement>("table.pdf-contact-row");
   contactTables.forEach((table) => {
     table.style.border = "none";
     table.style.borderCollapse = "collapse";
+    table.style.borderSpacing = "0";
     table.style.width = "auto";
-    table.style.margin = "0 0 3px 0";
+    table.style.margin = "0 0 2px 0";
     table.style.padding = "0";
     table.style.background = "transparent";
     const cells = table.querySelectorAll<HTMLTableCellElement>("td");
     if (cells.length >= 2) {
+      // html2canvas renders SVG icons ~6px higher than table-cell text baseline when both use vertical-align: middle.
+      // Using top alignment with explicit icon offset locks icons visually centered with the text line in exported PDFs.
       cells[0].style.border = "none";
-      cells[0].style.verticalAlign = "middle";
+      cells[0].style.verticalAlign = "top";
       cells[0].style.height = "16px";
-      cells[0].style.lineHeight = "16px";
+      cells[0].style.lineHeight = "1";
       cells[0].style.width = "16px";
-      cells[0].style.padding = "0 8px 0 0";
+      cells[0].style.padding = "6px 8px 0 0";
       cells[0].style.textAlign = "center";
       cells[0].style.background = "transparent";
       const svg = cells[0].querySelector("svg");
       if (svg) {
         svg.style.display = "block";
         svg.style.margin = "0 auto";
+        svg.style.width = "13px";
+        svg.style.height = "13px";
       }
 
       cells[1].style.border = "none";
-      cells[1].style.verticalAlign = "middle";
+      cells[1].style.verticalAlign = "top";
       cells[1].style.height = "16px";
       cells[1].style.lineHeight = "16px";
       cells[1].style.padding = "0";
+      cells[1].style.fontSize = "12px";
       cells[1].style.whiteSpace = "nowrap";
       cells[1].style.background = "transparent";
       const linkOrSpan = cells[1].querySelector<HTMLElement>("a, span");
       if (linkOrSpan) {
-        linkOrSpan.style.display = "inline-block";
-        linkOrSpan.style.verticalAlign = "middle";
+        linkOrSpan.style.display = "inline";
+        linkOrSpan.style.verticalAlign = "baseline";
         linkOrSpan.style.lineHeight = "16px";
       }
+    }
+  });
+
+  // Also slightly lower small inline SVG arrows (e.g. external link ↗) to counter html2canvas text-baseline offset
+  clonedDoc.querySelectorAll<SVGElement>("svg").forEach((svg) => {
+    if (svg.closest("table.pdf-contact-row")) return;
+    const h = parseFloat(svg.getAttribute("height") || svg.style.height || "0");
+    const parentTag = svg.parentElement?.tagName.toLowerCase() || "";
+    if (h > 0 && h <= 18 && ["p", "div", "span", "h2", "h3", "a"].includes(parentTag)) {
+      svg.style.verticalAlign = "baseline";
+      svg.style.position = "relative";
+      svg.style.top = "4px";
     }
   });
 };
@@ -440,19 +503,37 @@ async function prepareHtmlForWordExport(html: string): Promise<string> {
     if (children.length < 2 || children.length > 5) return;
 
     const table = document.createElement("table");
-    const extraBorder = flex.style.borderBottom ? `border-bottom:${flex.style.borderBottom};` : "";
-    const extraBg = flex.style.backgroundColor ? `background-color:${flex.style.backgroundColor};` : "";
-    table.setAttribute(
-      "style",
-      `width:100%;border-collapse:collapse;border:none;${extraBorder}${extraBg}margin:${
-        flex.style.margin || "0 0 6px 0"
-      };`
-    );
+    const preservedProps: string[] = [
+      "width:100%",
+      "border-collapse:collapse",
+      `margin:${flex.style.margin || "0 0 6px 0"}`,
+    ];
+    if (flex.style.border) preservedProps.push(`border:${flex.style.border}`);
+    else preservedProps.push("border:none");
+    if (flex.style.borderBottom) preservedProps.push(`border-bottom:${flex.style.borderBottom}`);
+    if (flex.style.borderTop) preservedProps.push(`border-top:${flex.style.borderTop}`);
+    if (flex.style.backgroundColor) preservedProps.push(`background-color:${flex.style.backgroundColor}`);
+    if (flex.style.color) preservedProps.push(`color:${flex.style.color}`);
+    if (flex.style.borderRadius) preservedProps.push(`border-radius:${flex.style.borderRadius}`);
+    table.setAttribute("style", preservedProps.join(";") + ";");
+
     const tbody = document.createElement("tbody");
     const tr = document.createElement("tr");
 
+    const padV = flex.style.paddingTop || flex.style.padding || "2px";
+    const padB = flex.style.paddingBottom || flex.style.padding || "2px";
+    const padL = flex.style.paddingLeft || "6px";
+    const padR = flex.style.paddingRight || "6px";
+    const vAlign =
+      flex.style.alignItems === "center"
+        ? "middle"
+        : flex.style.alignItems === "baseline"
+        ? "baseline"
+        : "top";
+
     children.forEach((child, idx) => {
       const td = document.createElement("td");
+      const isFirst = idx === 0;
       const isLast = idx === children.length - 1;
       const align =
         child.style.textAlign ||
@@ -460,9 +541,11 @@ async function prepareHtmlForWordExport(html: string): Promise<string> {
           ? "right"
           : "left");
       const wStyle = child.style.width ? `width:${child.style.width};` : "";
+      const pLeft = isFirst && flex.style.paddingLeft ? flex.style.paddingLeft : padL;
+      const pRight = isLast && flex.style.paddingRight ? flex.style.paddingRight : padR;
       td.setAttribute(
         "style",
-        `border:none;padding:2px 6px 2px 0;vertical-align:top;text-align:${align};${wStyle}`
+        `border:none;padding:${padV} ${pRight} ${padB} ${pLeft};vertical-align:${vAlign};text-align:${align};${wStyle}`
       );
       td.appendChild(child.cloneNode(true));
       tr.appendChild(td);
@@ -574,9 +657,16 @@ async function renderCanvasToMultiPagePdf(
     pdf.addPage();
   }
 
-  // If fits cleanly on 1 A4 page (with small 2% tolerance)
-  if (pdfHeight <= pageHeight * 1.03) {
-    pdf.addImage(imgData, "JPEG", 0, 0, pdfWidth, Math.min(pageHeight, pdfHeight));
+  // If fits cleanly on 1 A4 page (with small 6% tolerance, scaled proportionally to avoid blank sliver pages)
+  if (pdfHeight <= pageHeight * 1.06) {
+    if (pdfHeight <= pageHeight) {
+      pdf.addImage(imgData, "JPEG", 0, 0, pdfWidth, pdfHeight);
+    } else {
+      const fitRatio = pageHeight / pdfHeight;
+      const fitW = pdfWidth * fitRatio;
+      const offsetX = (pdfWidth - fitW) / 2;
+      pdf.addImage(imgData, "JPEG", offsetX, 0, fitW, pageHeight);
+    }
     return;
   }
 
@@ -691,6 +781,7 @@ export async function exportDocument(
         document.body.appendChild(container);
 
         try {
+          await waitForImagesReady(container);
           const canvas = await html2canvas(container, { scale: 2, backgroundColor: "#ffffff" });
           document.body.removeChild(container);
           const pdf = new jsPDF("p", "mm", "a4");
@@ -768,6 +859,7 @@ export async function exportDocument(
 
       if (pageSheets.length > 0) {
         try {
+          await waitForImagesReady(tempDiv);
           const pdf = new jsPDF("p", "mm", "a4");
           for (let i = 0; i < pageSheets.length; i++) {
             const sheet = pageSheets[i];
@@ -825,6 +917,7 @@ export async function exportDocument(
         document.body.appendChild(container);
 
         try {
+          await waitForImagesReady(container);
           const canvas = await html2canvas(container, {
             scale: 2,
             useCORS: true,
