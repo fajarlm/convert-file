@@ -26,6 +26,7 @@ interface PdfVisualItem {
   y: number;
   width: number;
   fontSize: number;
+  pxScale: number;
   isBold: boolean;
   fontWeight: number;
   isItalic: boolean;
@@ -34,6 +35,7 @@ interface PdfVisualItem {
   bgColor?: string;
   fontName: string;
   url?: string;
+  drawOrder?: number;
 }
 
 interface PdfLine {
@@ -157,6 +159,29 @@ function isNearWhite(hex: string | undefined): boolean {
     return r >= 252 && g >= 252 && b >= 252;
   }
   return h === "fff" || h === "ffffff";
+}
+
+function blendColorWithWhite(hex: string, alpha: number): string {
+  if (!hex || hex === "transparent" || alpha >= 0.99) return hex;
+  const a = Math.max(0, Math.min(1, alpha));
+  const h = hex.replace("#", "").trim();
+  if (h.length === 6) {
+    const r = parseInt(h.slice(0, 2), 16);
+    const g = parseInt(h.slice(2, 4), 16);
+    const b = parseInt(h.slice(4, 6), 16);
+    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+      const br = Math.round(r * a + 255 * (1 - a));
+      const bg = Math.round(g * a + 255 * (1 - a));
+      const bb = Math.round(b * a + 255 * (1 - a));
+      return (
+        "#" +
+        [br, bg, bb]
+          .map((n) => Math.min(255, Math.max(0, n)).toString(16).padStart(2, "0"))
+          .join("")
+      );
+    }
+  }
+  return hex;
 }
 
 function convertPdfImageToDataUrl(imgObj: PdfImageObject | null | undefined): string | null {
@@ -544,11 +569,12 @@ function resolveFontStyle(
 }
 
 function renderRunHtml(it: PdfVisualItem, suppressBg = false): string {
+  const fontPx = Math.max(9.5, Math.round(it.fontSize * (it.pxScale || 1.333) * 10) / 10);
   const styles: string[] = [
     `color: ${it.color || "#111111"}`,
     `font-family: ${it.fontFamily}`,
     `font-weight: ${it.fontWeight}`,
-    `font-size: ${Math.max(9.5, Math.round(it.fontSize * 10) / 10)}px`,
+    `font-size: ${fontPx}px`,
   ];
   if (it.isItalic) styles.push("font-style: italic");
   if (!suppressBg && it.bgColor) {
@@ -742,8 +768,9 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
     const pdfDots: Array<{ x: number; y: number; size: number; color: string }> = [];
     const pdfRects: PdfRect[] = [];
     const pdfVectorPaths: PdfVectorPath[] = [];
-    const textDrawEvents: Array<{ color: string; x: number; y: number; ch: string }> = [];
+    const textDrawEvents: Array<{ color: string; x: number; y: number; ch: string; drawOrder: number }> = [];
     let pageBgColor = "#ffffff";
+    const pxScale = Math.min(1.5, Math.max(1.0, 794 / (pageW || 595.3)));
 
     let opList: { fnArray: number[]; argsArray: unknown[] } | null = null;
     try {
@@ -753,6 +780,8 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
         matrix: number[];
         fillColor: string;
         strokeColor: string;
+        fillAlpha: number;
+        strokeAlpha: number;
         lineWidth: number;
         lineDash: number[];
         isCircularClip: boolean;
@@ -766,6 +795,8 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
         matrix: [1, 0, 0, 1, 0, 0],
         fillColor: "#111111",
         strokeColor: "#111111",
+        fillAlpha: 1,
+        strokeAlpha: 1,
         lineWidth: 1,
         lineDash: [],
         isCircularClip: false,
@@ -778,6 +809,8 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
         matrix: [...s.matrix],
         fillColor: s.fillColor,
         strokeColor: s.strokeColor,
+        fillAlpha: s.fillAlpha,
+        strokeAlpha: s.strokeAlpha,
         lineWidth: s.lineWidth,
         lineDash: [...s.lineDash],
         isCircularClip: s.isCircularClip,
@@ -798,6 +831,16 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
         } else if (fn === pdfjsLib.OPS.restore) {
           if (stateStack.length > 0) {
             state = stateStack.pop()!;
+          }
+        } else if (fn === pdfjsLib.OPS.setGState && Array.isArray(args?.[0])) {
+          for (const entry of args[0] as Array<[string, unknown]>) {
+            if (Array.isArray(entry)) {
+              if (entry[0] === "ca" && typeof entry[1] === "number") {
+                state.fillAlpha = entry[1];
+              } else if (entry[0] === "CA" && typeof entry[1] === "number") {
+                state.strokeAlpha = entry[1];
+              }
+            }
           }
         } else if (fn === pdfjsLib.OPS.transform) {
           const tm = extractMatrix6(args);
@@ -908,11 +951,13 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
             ch = txt ? txt[0] : "";
           }
           if (ch || !Array.isArray(args?.[0])) {
+            const rawFill = state.fillColor !== "transparent" ? state.fillColor : "#111111";
             textDrawEvents.push({
-              color: state.fillColor !== "transparent" ? state.fillColor : "#111111",
+              color: blendColorWithWhite(rawFill, state.fillAlpha),
               x: combined[4],
               y: pageH - combined[5],
               ch,
+              drawOrder: i,
             });
           }
         } else if (fn === pdfjsLib.OPS.clip || fn === pdfjsLib.OPS.eoClip) {
@@ -1178,6 +1223,7 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
       const fontInfo = resolveFontStyle(fontName, stylesMap[fontName], commonFontObj);
 
       let color = "#111111";
+      let drawOrder = 0;
       if (textDrawEvents.length > 0) {
         const firstChar = item.str.trim()[0] || "";
         const maxDy = Math.max(5, fontSize * 0.5);
@@ -1191,13 +1237,17 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
           if (dx > 16) continue;
           const charPenalty = firstChar && ev.ch && ev.ch !== firstChar ? 10 : 0;
           const score = dy * 3 + dx + charPenalty;
-          if (score < bestScore) {
+          if (
+            score < bestScore ||
+            (Math.abs(score - bestScore) < 0.01 && bestEvent && ev.drawOrder > bestEvent.drawOrder)
+          ) {
             bestScore = score;
             bestEvent = ev;
           }
         }
         if (bestEvent) {
           color = bestEvent.color;
+          drawOrder = bestEvent.drawOrder;
         }
       }
 
@@ -1221,6 +1271,7 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
         y,
         width,
         fontSize,
+        pxScale,
         isBold: fontInfo.isBold || fontSize >= 16,
         fontWeight: fontInfo.fontWeight,
         isItalic: fontInfo.isItalic,
@@ -1229,8 +1280,27 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
         bgColor: enclosingRect?.fillColor,
         fontName,
         url: matchedAnn?.url,
+        drawOrder,
       });
     }
+
+    // Deduplicate stacked whiteout/overlay text drawn at the exact same (x, y) — keep the latest drawn layer
+    const dedupedItems: PdfVisualItem[] = [];
+    for (const it of rawItems) {
+      const overlapIdx = dedupedItems.findIndex(
+        (prev) => Math.abs(prev.x - it.x) <= 3 && Math.abs(prev.y - it.y) <= 3
+      );
+      if (overlapIdx >= 0) {
+        const prev = dedupedItems[overlapIdx];
+        if ((it.drawOrder || 0) >= (prev.drawOrder || 0)) {
+          dedupedItems[overlapIdx] = it;
+        }
+      } else {
+        dedupedItems.push(it);
+      }
+    }
+    rawItems.length = 0;
+    rawItems.push(...dedupedItems);
 
     rawItems.sort((a, b) => (Math.abs(a.y - b.y) > 3.5 ? a.y - b.y : a.x - b.x));
 
@@ -1413,7 +1483,7 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
           </div>`
         : "";
 
-      const contactsHtml = `<div style="display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: #111111; min-width: 200px;">
+      const contactsHtml = `<div style="display: flex; flex-direction: column; gap: 3px; font-size: ${Math.round(9.3 * pxScale * 10) / 10}px; color: #222222; min-width: 245px;">
         ${contactItems
           .map((c) => {
             const parsed = parseContactItem(c);
@@ -1427,26 +1497,24 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
             if (nearbyIcon) nearbyIcon.used = true;
 
             const iconSvg = nearbyIcon ? nearbyIcon.svgHtml : getContactSvg(parsed.type);
-            const textStyle = `color: ${c.color || "#111111"}; font-family: ${
+            const cFontPx = Math.max(11, Math.min(14, Math.round(c.fontSize * pxScale * 10) / 10));
+            const textStyle = `color: ${c.color || "#222222"}; font-family: ${
               c.fontFamily
-            }; font-size: ${Math.max(
-              11,
-              Math.min(13, c.fontSize)
-            )}px; text-decoration: none; display: inline-block; vertical-align: middle; line-height: 16px;`;
+            }; font-size: ${cFontPx}px; text-decoration: none; display: inline-block; vertical-align: middle; line-height: 16px;`;
             const content = parsed.href
               ? `<a href="${parsed.href}" ${
                   parsed.href.startsWith("http") ? 'target="_blank" rel="noopener noreferrer"' : ""
                 } style="${textStyle}">${escapeHtml(parsed.label)}</a>`
               : `<span style="${textStyle}">${escapeHtml(parsed.label)}</span>`;
             return `
-              <table class="pdf-contact-row" style="border: none !important; border-collapse: collapse !important; margin: 0 0 3px 0 !important; padding: 0 !important; width: auto !important; background: transparent !important; line-height: 1 !important;">
+              <table class="pdf-contact-row" style="border: none !important; border-collapse: collapse !important; margin: 0 0 2px 0 !important; padding: 0 !important; width: auto !important; background: transparent !important; line-height: 1 !important;">
                 <tbody>
                   <tr style="border: none !important; background: transparent !important; height: 16px !important;">
                     <td class="pdf-contact-cell" style="border: none !important; padding: 0 8px 0 0 !important; vertical-align: middle !important; width: 16px !important; height: 16px !important; text-align: center !important; background: transparent !important; line-height: 1 !important;">
                       ${iconSvg}
                     </td>
-                    <td class="pdf-contact-cell" style="border: none !important; padding: 0 !important; vertical-align: middle !important; font-size: 12px !important; line-height: 16px !important; height: 16px !important; color: ${
-                      c.color || "#111111"
+                    <td class="pdf-contact-cell" style="border: none !important; padding: 0 !important; vertical-align: middle !important; font-size: ${cFontPx}px !important; line-height: 16px !important; height: 16px !important; color: ${
+                      c.color || "#222222"
                     } !important; background: transparent !important; white-space: nowrap !important;">
                       ${content}
                     </td>
@@ -1460,13 +1528,13 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
 
       const headerBorderStyle = headerLine
         ? `${Math.max(1, headerLine.thickness)}px ${headerLine.dashStyle} ${headerLine.color}`
-        : "1px dotted #888888";
+        : "none";
 
       const roleLinesHtml = roleItems
         .map(
           (r) =>
-            `<div style="font-size: ${Math.max(11.5, r.fontSize)}px; font-weight: ${
-              r.fontWeight || 500
+            `<div style="font-size: ${Math.max(11.5, Math.round(r.fontSize * pxScale * 10) / 10)}px; font-weight: ${
+              r.fontWeight || 400
             }; font-style: ${r.isItalic ? "italic" : "normal"}; font-family: ${
               r.fontFamily
             }; color: ${r.color || "#555555"}; margin-top: 2px;">${escapeHtml(r.str)}</div>`
@@ -1474,15 +1542,17 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
         .join("");
 
       pageElements.push(`
-        <div class="pdf-cv-header" style="display: flex; justify-content: space-between; align-items: flex-start; gap: 24px; padding-bottom: 20px; border-bottom: ${headerBorderStyle}; margin-bottom: 20px;">
-          <div style="display: flex; align-items: flex-start; gap: 20px;">
+        <div class="pdf-cv-header" style="display: flex; justify-content: space-between; align-items: flex-start; gap: 24px; padding-bottom: ${
+          headerLine ? "18px" : "8px"
+        }; border-bottom: ${headerBorderStyle}; margin-bottom: ${headerLine ? "18px" : "24px"};">
+          <div style="display: flex; align-items: center; gap: 28px;">
             ${photoHtml}
             <div>
               <h1 style="font-size: ${
-                nameItem?.fontSize ? Math.round(nameItem.fontSize * 1.1) : 24
+                nameItem?.fontSize ? Math.round(nameItem.fontSize * pxScale * 10) / 10 : 24
               }px; font-weight: ${nameItem?.fontWeight || 700}; font-family: ${
         nameItem?.fontFamily || "inherit"
-      }; color: ${nameItem?.color || "#111111"}; margin: 0 0 4px 0; letter-spacing: -0.2px; ${
+      }; color: ${nameItem?.color || "#111111"}; margin: 0 0 3px 0; letter-spacing: -0.2px; ${
         (nameItem?.str?.length || 0) <= 28 ? "white-space: nowrap;" : ""
       }">${escapeHtml(nameItem?.str || "")}</h1>
               ${roleLinesHtml}
@@ -1568,6 +1638,7 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
       pageElements,
       pageW,
       pageH,
+      pxScale,
       pdfLines,
       pdfRects,
       vectorIcons,
@@ -1575,8 +1646,11 @@ export async function extractFromPdf(buffer: ArrayBuffer): Promise<PdfExtraction
       pageImages
     );
 
+    const padX = Math.round(40 * pxScale);
+    const padTop = Math.round(36 * pxScale);
+    const padBottom = Math.round(42 * pxScale);
     pageSheetsHtml.push(`
-      <div class="pdf-page-sheet doc-page-sheet" style="width: 100%; max-width: 794px; min-height: 1050px; margin: 0 auto 32px auto; background-color: ${pageBgColor}; padding: 48px 56px; box-shadow: 0 4px 20px rgba(0,0,0,0.12); border-radius: 4px; box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #222222; position: relative;">
+      <div class="pdf-page-sheet doc-page-sheet" style="width: 100%; max-width: 794px; min-height: 1122px; margin: 0 auto 32px auto; background-color: ${pageBgColor}; padding: ${padTop}px ${padX}px ${padBottom}px ${padX}px; box-shadow: 0 4px 20px rgba(0,0,0,0.12); border-radius: 4px; box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #222222; position: relative;">
         ${pageElements.join("\n")}
       </div>
     `);
@@ -1594,6 +1668,7 @@ function renderPageBuckets(
   output: string[],
   pageWidth: number,
   pageHeight: number,
+  pxScale: number,
   pdfLines: PdfLine[],
   pdfRects: PdfRect[],
   vectorIcons: ClusteredSvgIcon[],
@@ -1603,6 +1678,19 @@ function renderPageBuckets(
   >
 ) {
   const renderedTables = new Set<RectTableBlock>();
+  const contentLeft = Math.min(48, Math.max(24, pageWidth * 0.067));
+  const contentWidth = Math.max(300, pageWidth - contentLeft * 2);
+  const rightMarginX = pageWidth - contentLeft;
+  const pagePadX = Math.round(40 * pxScale);
+
+  const calcTopGapPx = (currY: number, lastY: number, fontSizePt: number, fallbackPx: number): number => {
+    if (lastY <= 0) return fallbackPx;
+    const rawGapPt = currY - lastY;
+    const lineHeightPt = fontSizePt * 1.38;
+    const extraPt = rawGapPt - lineHeightPt;
+    if (extraPt <= 2) return 0;
+    return Math.min(34, Math.max(2, Math.round(extraPt * pxScale * 0.72)));
+  };
 
   const flushVisualsBeforeY = (targetY: number, prevY: number) => {
     const pendingBlocks: Array<{ sortY: number; html: string }> = [];
@@ -1695,15 +1783,16 @@ function renderPageBuckets(
     preMatchedInlineIcons.forEach((ic) => {
       ic.used = false;
     });
+    const lastRenderedY = prevY;
     prevY = bucket.y;
 
-    // Page number footer
+    // Page number footer pinned to bottom-right of the page sheet
     if (bucket.y > pageHeight - 55) {
       output.push(
-        `<div style="text-align: right; font-size: ${Math.max(
-          9.5,
-          bucket.items[0]?.fontSize || 10.5
-        )}px; color: ${bucket.items[0]?.color || "#737373"}; margin-top: 10px;">${escapeHtml(
+        `<div class="pdf-page-footer" style="position: absolute; bottom: 20px; right: ${pagePadX}px; text-align: right; font-size: ${Math.max(
+          10.5,
+          Math.round((bucket.items[0]?.fontSize || 9.3) * pxScale * 10) / 10
+        )}px; color: ${bucket.items[0]?.color || "#888888"}; margin: 0;">${escapeHtml(
           bucket.items.map((it) => it.str).join(" ")
         )}</div>`
       );
@@ -1852,26 +1941,28 @@ function renderPageBuckets(
           ? joinBucketItemsHtml(bucket.items, true) + inlineSuffixHtml
           : escapeHtml(fullLineStr) + inlineSuffixHtml;
 
+      const headingFontPx = Math.max(13, Math.round(first.fontSize * pxScale * 10) / 10);
+      const headingMarginTop = lastRenderedY > 0 ? Math.max(14, calcTopGapPx(bucket.y, lastRenderedY, first.fontSize, 22)) : 6;
       if (iconPrefix) {
         output.push(`
-          <div style="display: flex; align-items: center; gap: 8px; border-bottom: ${borderBottomCss}; padding-bottom: 4px; margin-top: 18px; margin-bottom: 10px;">
+          <div style="display: flex; align-items: center; gap: 8px; border-bottom: ${borderBottomCss}; padding-bottom: 5px; margin-top: ${headingMarginTop}px; margin-bottom: 10px;">
             ${iconPrefix}
-            <h2 style="font-size: ${Math.max(13, Math.round(first.fontSize * 1.05))}px; font-weight: ${
+            <h2 style="font-size: ${headingFontPx}px; font-weight: ${
           first.fontWeight || 700
         }; font-family: ${first.fontFamily}; font-style: ${
           first.isItalic ? "italic" : "normal"
-        }; color: ${first.color || "#111111"}; margin: 0; letter-spacing: 0.5px;">${headingContentHtml}</h2>
+        }; color: ${first.color || "#111111"}; margin: 0; letter-spacing: 0.6px;">${headingContentHtml}</h2>
           </div>
         `);
       } else {
         output.push(`
-          <h2 style="font-size: ${Math.max(13, Math.round(first.fontSize * 1.05))}px; font-weight: ${
+          <h2 style="font-size: ${headingFontPx}px; font-weight: ${
           first.fontWeight || 700
         }; font-family: ${first.fontFamily}; font-style: ${
           first.isItalic ? "italic" : "normal"
         }; color: ${first.color || "#111111"}; ${
           isCenteredHeading ? "text-align: center;" : ""
-        } border-bottom: ${borderBottomCss}; padding-bottom: 4px; margin-top: 18px; margin-bottom: 10px; letter-spacing: 0.5px;">
+        } border-bottom: ${borderBottomCss}; padding-bottom: 5px; margin-top: ${headingMarginTop}px; margin-bottom: 10px; letter-spacing: 0.6px;">
             ${headingContentHtml}
           </h2>
         `);
@@ -1884,37 +1975,63 @@ function renderPageBuckets(
     if (!cardRect && bucket.items.length === 2 && bucket.items[1].x - bucket.items[0].x > 100) {
       const left = bucket.items[0];
       const right = bucket.items[1];
-      output.push(`
-        <div style="display: flex; justify-content: space-between; align-items: baseline; margin-top: 10px; margin-bottom: 2px;">
-          <div>${renderRunHtml(left)}${inlineSuffixHtml}</div>
-          <div style="text-align: right;">${renderRunHtml(right)}</div>
-        </div>
-      `);
+      const rowGapTop = calcTopGapPx(bucket.y, lastRenderedY, first.fontSize, 8);
+      const rightIsFlush = right.x + right.width >= rightMarginX - 24;
+      if (rightIsFlush) {
+        output.push(`
+          <div style="display: flex; justify-content: space-between; align-items: baseline; margin-top: ${rowGapTop}px; margin-bottom: 1px; line-height: 1.32;">
+            <div>${renderRunHtml(left)}${inlineSuffixHtml}</div>
+            <div style="text-align: right; white-space: nowrap;">${renderRunHtml(right)}</div>
+          </div>
+        `);
+      } else {
+        const w0 = Math.max(15, Math.min(80, Math.round(((right.x - contentLeft) / contentWidth) * 100)));
+        const w1 = 100 - w0;
+        output.push(`
+          <div style="display: flex; align-items: baseline; margin-top: ${rowGapTop}px; margin-bottom: 1px; line-height: 1.32;">
+            <span style="width: ${w0}%;">${renderRunHtml(left)}${inlineSuffixHtml}</span>
+            <span style="width: ${w1}%;">${renderRunHtml(right)}</span>
+          </div>
+        `);
+      }
       i++;
       continue;
     }
 
-    // 3-column split
+    // 3-column split with proportional column widths from actual PDF x-coordinates
     if (!cardRect && bucket.items.length === 3 && bucket.items[2].x - bucket.items[0].x > 160) {
+      const [c0, c1, c2] = bucket.items;
+      const w0 = Math.max(15, Math.min(70, ((c1.x - contentLeft) / contentWidth) * 100));
+      const w1 = Math.max(12, Math.min(60, ((c2.x - c1.x) / contentWidth) * 100));
+      const w2 = Math.max(10, 100 - w0 - w1);
+      const c2FlushRight = c2.x + c2.width >= rightMarginX - 24;
+      const rowGapTop = calcTopGapPx(bucket.y, lastRenderedY, first.fontSize, 4);
       output.push(`
-        <div style="display: flex; justify-content: space-between; align-items: center; padding: 3px 0;">
-          <span style="width: 45%;">${renderRunHtml(bucket.items[0])}</span>
-          <span style="width: 30%;">${renderRunHtml(bucket.items[1])}</span>
-          <span style="width: 25%; text-align: right;">${renderRunHtml(bucket.items[2])}</span>
+        <div style="display: flex; align-items: center; margin-top: ${rowGapTop}px; padding: 2px 0; line-height: 1.3;">
+          <span style="width: ${w0.toFixed(1)}%;">${renderRunHtml(c0)}</span>
+          <span style="width: ${w1.toFixed(1)}%;">${renderRunHtml(c1)}</span>
+          <span style="width: ${w2.toFixed(1)}%; ${c2FlushRight ? "text-align: right;" : "text-align: left;"}">${renderRunHtml(c2)}</span>
         </div>
       `);
       i++;
       continue;
     }
 
-    // 4-column split
+    // 4-column split with proportional column widths from actual PDF x-coordinates
     if (!cardRect && bucket.items.length === 4 && bucket.items[3].x - bucket.items[0].x > 180) {
+      const [c0, c1, c2, c3] = bucket.items;
+      const w0 = Math.max(10, Math.min(50, ((c1.x - contentLeft) / contentWidth) * 100));
+      const w1 = Math.max(10, Math.min(50, ((c2.x - c1.x) / contentWidth) * 100));
+      const w2 = Math.max(10, Math.min(50, ((c3.x - c2.x) / contentWidth) * 100));
+      const w3 = Math.max(10, 100 - w0 - w1 - w2);
+      const c3FlushRight = c3.x + c3.width >= rightMarginX - 24;
+      const rowGapTop = calcTopGapPx(bucket.y, lastRenderedY, first.fontSize, 4);
       output.push(`
-        <div style="display: flex; justify-content: space-between; align-items: center; padding: 3px 0;">
-          <span style="width: 25%;">${renderRunHtml(bucket.items[0])}</span>
-          <span style="width: 25%;">${renderRunHtml(bucket.items[1])}</span>
-          <span style="width: 25%;">${renderRunHtml(bucket.items[2])}</span>
-          <span style="width: 25%; text-align: right;">${renderRunHtml(bucket.items[3])}</span>
+        <div style="display: flex; align-items: center; margin-top: ${rowGapTop}px; padding: 2px 0; line-height: 1.3;">
+          <span style="width: ${w0.toFixed(1)}%;">${renderRunHtml(c0)}</span>
+          <span style="width: ${w1.toFixed(1)}%;">${renderRunHtml(c1)}</span>
+          <span style="width: ${w2.toFixed(1)}%;">${renderRunHtml(c2)}</span>
+          <span style="width: ${w3.toFixed(1)}%; ${c3FlushRight ? "text-align: right;" : "text-align: left;"}">${renderRunHtml(c3)}</span>
         </div>
       `);
       i++;
@@ -1966,9 +2083,10 @@ function renderPageBuckets(
       first.x > pageWidth * 0.08;
     const lineHtml = joinBucketItemsHtml(bucket.items, false) + inlineSuffixHtml;
 
+    const lineTopGap = calcTopGapPx(bucket.y, lastRenderedY, first.fontSize, 2);
     if (leftIcon) {
       output.push(`
-        <table class="pdf-contact-row" style="border: none !important; border-collapse: collapse !important; margin: 2px 0 4px 0 !important; padding: 0 !important; width: auto !important; background: transparent !important;">
+        <table class="pdf-contact-row" style="border: none !important; border-collapse: collapse !important; margin: ${lineTopGap}px 0 2px 0 !important; padding: 0 !important; width: auto !important; background: transparent !important;">
           <tbody>
             <tr style="border: none !important; background: transparent !important;">
               <td class="pdf-contact-cell" style="border: none !important; padding: 0 8px 0 0 !important; vertical-align: middle !important; width: 16px !important; text-align: center !important; background: transparent !important;">
@@ -1983,7 +2101,7 @@ function renderPageBuckets(
       `);
     } else {
       output.push(`
-        <p style="margin: 4px 0 6px 0; line-height: 1.5; ${
+        <p style="margin: ${lineTopGap}px 0 1px 0; line-height: 1.3; ${
           isCenteredLine ? "text-align: center;" : ""
         }">
           ${lineHtml}
